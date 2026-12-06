@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Model weights & datasets
+models/*.pt
+models/*.onnx
+models/*.safetensors
+!models/.gitkeep
+data/
+runs/
+*.sqlite
+*.db
+
+# .NET / BepInEx build outputs
+mod/**/bin/
+mod/**/obj/
+mod/refs/*.dll
+dist/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
