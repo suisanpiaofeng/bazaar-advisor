@@ -11,4 +11,9 @@
 - `models/` — 用户自行放入或训练得到的模型权重（不随插件本体分发）。
 - `docs/` — 可行性调研、架构设计与开发路线。
 
-详情见 [docs/01-feasibility-and-roadmap.md](docs/01-feasibility-and-roadmap.md)。
+## 设计与规划文档
+
+- [docs/01-feasibility-and-roadmap.md](docs/01-feasibility-and-roadmap.md) — 初步可行性调研与双机分工
+- [docs/02-game-internals-deconstruction.md](docs/02-game-internals-deconstruction.md) — 游戏与 BPP 文件深度解构报告
+- [docs/03-plugin-architecture-and-dev-plan.md](docs/03-plugin-architecture-and-dev-plan.md) — 插件详尽开发方案与里程碑
+- [docs/04-model-training-plan.md](docs/04-model-training-plan.md) — 模型训练全案（无头仿真引擎 + 云端租卡策略）
