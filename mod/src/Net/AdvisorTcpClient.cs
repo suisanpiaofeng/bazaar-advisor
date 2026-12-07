@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Text;
 using BazaarAdvisor.Config;
@@ -16,6 +17,17 @@ public sealed class RankedAction
     public string Label { get; set; } = "";
 }
 
+public sealed class PlacementStep
+{
+    public string InstanceId { get; set; } = "";
+    public string TemplateId { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string FromSection { get; set; } = "";
+    public int FromSocket { get; set; }
+    public int ToSocket { get; set; }
+    public bool Changed { get; set; }
+}
+
 public sealed class AdvisorResult
 {
     public bool Connected { get; set; }
@@ -27,6 +39,8 @@ public sealed class AdvisorResult
     public double PvpWinProb { get; set; }
     public double LatencyMs { get; set; }
     public List<RankedAction> TopActions { get; set; } = new();
+    public bool PlacementChanged { get; set; }
+    public List<PlacementStep> RecommendedPlacement { get; set; } = new();
 }
 
 public sealed class AdvisorTcpClient : IDisposable
@@ -40,6 +54,8 @@ public sealed class AdvisorTcpClient : IDisposable
     private ObsFrame? _pendingFrame;
     private string? _pendingModelSelect;
     private AdvisorResult _latest = new();
+    private Process? _managedServer;
+    private DateTime _lastLaunchAttemptUtc = DateTime.MinValue;
 
     public AdvisorTcpClient(AdvisorConfig config)
     {
@@ -87,6 +103,8 @@ public sealed class AdvisorTcpClient : IDisposable
                 PvpWinProb = _latest.PvpWinProb,
                 LatencyMs = _latest.LatencyMs,
                 TopActions = _latest.TopActions,
+                PlacementChanged = _latest.PlacementChanged,
+                RecommendedPlacement = _latest.RecommendedPlacement,
             };
         }
     }
@@ -109,6 +127,7 @@ public sealed class AdvisorTcpClient : IDisposable
                     {
                         tcp.Dispose();
                         tcp = null;
+                        TryEnsureLocalServer();
                         UpdateStatus(false, $"Offline ({_config.ServerHost}:{_config.ServerPort})");
                         _wake.WaitOne(1500);
                         continue;
@@ -176,6 +195,7 @@ public sealed class AdvisorTcpClient : IDisposable
                         new Dictionary<string, object?>
                         {
                             ["op"] = "infer",
+                            ["lang"] = _config.Language,
                             ["frame"] = frame.ToWireDict(),
                         }
                     );
@@ -199,6 +219,26 @@ public sealed class AdvisorTcpClient : IDisposable
                             }
                         }
 
+                        var placement = new List<PlacementStep>();
+                        if (resp["placement"] is JArray pArr)
+                        {
+                            foreach (var pItem in pArr)
+                            {
+                                placement.Add(
+                                    new PlacementStep
+                                    {
+                                        InstanceId = pItem.Value<string>("instance_id") ?? "",
+                                        TemplateId = pItem.Value<string>("template_id") ?? "",
+                                        Name = pItem.Value<string>("name") ?? "",
+                                        FromSection = pItem.Value<string>("from_section") ?? "",
+                                        FromSocket = pItem.Value<int?>("from_socket") ?? -1,
+                                        ToSocket = pItem.Value<int?>("to_socket") ?? -1,
+                                        Changed = pItem.Value<bool?>("changed") ?? false,
+                                    }
+                                );
+                            }
+                        }
+
                         lock (_lock)
                         {
                             _latest = new AdvisorResult
@@ -212,6 +252,8 @@ public sealed class AdvisorTcpClient : IDisposable
                                 PvpWinProb = resp.Value<double?>("pvp_win_prob") ?? 0.0,
                                 LatencyMs = resp.Value<double?>("latency_ms") ?? 0.0,
                                 TopActions = actions,
+                                PlacementChanged = resp.Value<bool?>("placement_changed") ?? false,
+                                RecommendedPlacement = placement,
                             };
                         }
                     }
@@ -299,9 +341,89 @@ public sealed class AdvisorTcpClient : IDisposable
         return buf;
     }
 
+    private void TryEnsureLocalServer()
+    {
+        if (!_config.AutoStartServer)
+            return;
+        if (_config.ServerHost != "127.0.0.1" && _config.ServerHost != "localhost")
+            return;
+        if (_managedServer != null && !_managedServer.HasExited)
+            return;
+        if ((DateTime.UtcNow - _lastLaunchAttemptUtc).TotalSeconds < 12.0)
+            return;
+        _lastLaunchAttemptUtc = DateTime.UtcNow;
+
+        try
+        {
+            var pluginDir = Path.GetDirectoryName(typeof(BazaarAdvisorPlugin).Assembly.Location);
+            if (string.IsNullOrEmpty(pluginDir))
+                return;
+            var serverPy = Path.Combine(pluginDir, "server", "advisor_server.py");
+            var vocabDir = Path.Combine(pluginDir, "vocab");
+            if (!File.Exists(serverPy))
+                return;
+
+            var args =
+                $"-B \"{serverPy}\" --host 127.0.0.1 --port {_config.ServerPort} "
+                + $"--vocab-dir \"{vocabDir}\" --models-dir \"{AdvisorConfig.ModelsDir}\"";
+
+            var candidates = new List<string>();
+            if (!string.IsNullOrWhiteSpace(_config.PythonPath) && _config.PythonPath.Trim() != "python")
+                candidates.Add(_config.PythonPath.Trim());
+            var localVenvPy = Path.Combine(AdvisorConfig.UserDataRoot, "venv", "Scripts", "python.exe");
+            if (File.Exists(localVenvPy))
+                candidates.Add(localVenvPy);
+            var devVenvPy = @"D:\桌面\AI coding\bazaarnet\.venv\Scripts\python.exe";
+            if (File.Exists(devVenvPy))
+                candidates.Add(devVenvPy);
+            if (!candidates.Contains("python"))
+                candidates.Add("python");
+            if (!candidates.Contains("py"))
+                candidates.Add("py");
+
+            foreach (var exe in candidates)
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = exe,
+                        Arguments = args,
+                        WorkingDirectory = pluginDir,
+                        CreateNoWindow = true,
+                        UseShellExecute = false,
+                    };
+                    var proc = Process.Start(psi);
+                    if (proc != null)
+                    {
+                        _managedServer = proc;
+                        return;
+                    }
+                }
+                catch
+                {
+                    // Try next python launcher candidate
+                }
+            }
+        }
+        catch
+        {
+            // Never disrupt game thread on auto-launch error
+        }
+    }
+
     public void Dispose()
     {
         _disposed = true;
         _wake.Set();
+        try
+        {
+            if (_managedServer != null && !_managedServer.HasExited)
+                _managedServer.Kill();
+        }
+        catch
+        {
+            // Ignore shutdown race
+        }
     }
 }

@@ -6,7 +6,11 @@ public sealed class AdvisorConfig
 {
     public string ServerHost { get; set; } = "127.0.0.1";
     public int ServerPort { get; set; } = 47900;
+    public bool AutoStartServer { get; set; } = true;
+    public string PythonPath { get; set; } = "python";
     public string SelectedModel { get; set; } = "auto";
+    public string Language { get; set; } = "zh-CN";
+    public bool HighlightBestAction { get; set; } = true;
     public bool RecordTrajectories { get; set; } = true;
     public bool HudVisible { get; set; } = true;
     public float HudX { get; set; } = 24f;

@@ -2,6 +2,7 @@ using System.Collections;
 using System.Reflection;
 using BazaarAdvisor.Observation;
 using BazaarAdvisor.Recording;
+using BazaarGameClient.Domain.Models.Cards;
 using BazaarGameShared.Domain.Core;
 using HarmonyLib;
 using Networking;
@@ -11,13 +12,12 @@ namespace BazaarAdvisor.Patches;
 [HarmonyPatch]
 internal static class CommandRecordPatch
 {
-    private static readonly string[] Methods =
+    private static readonly string[] CmdMethods =
     {
-        "SendInitializeRun",
-        "SendSelectItem",
+        "SelectItem",
         "SendMoveItem",
         "SendSelectSkill",
-        "SendSelectEncounter",
+        "SelectEncounter",
         "SendReRollSelection",
         "SendExitCurrentState",
         "SendSellCard",
@@ -25,10 +25,25 @@ internal static class CommandRecordPatch
         "SendAbandonRun",
     };
 
-    private static IEnumerable<MethodBase> TargetMethods() =>
-        Methods
-            .Select(name => AccessTools.Method(typeof(HttpGameClient), name))
-            .Where(m => m != null)!;
+    private static IEnumerable<MethodBase> TargetMethods()
+    {
+        var list = new List<MethodBase>();
+        var initRun = AccessTools.Method(typeof(HttpGameClient), "SendInitializeRun");
+        if (initRun != null)
+            list.Add(initRun);
+
+        var cmdType = AccessTools.TypeByName("TheBazaar.Cmd");
+        if (cmdType != null)
+        {
+            foreach (var name in CmdMethods)
+            {
+                var m = AccessTools.Method(cmdType, name);
+                if (m != null)
+                    list.Add(m);
+            }
+        }
+        return list;
+    }
 
     [HarmonyPrefix]
     private static void Prefix(MethodBase __originalMethod, object[] __args)
@@ -43,15 +58,23 @@ internal static class CommandRecordPatch
             var args = new Dictionary<string, object?>();
             for (int i = 0; i < parameters.Length && i < __args.Length; i++)
             {
+                if (__args[i] is Delegate) continue;
                 args[parameters[i].Name ?? $"arg{i}"] = Describe(__args[i]);
             }
 
+            string cmdName = __originalMethod.Name switch
+            {
+                "SelectItem" => "SendSelectItem",
+                "SelectEncounter" => "SendSelectEncounter",
+                var n => n,
+            };
+
             var preState = StateCollector.TryCapture();
-            recorder.RecordCommand(__originalMethod.Name, args, preState);
+            recorder.RecordCommand(cmdName, args, preState);
         }
-        catch
+        catch (Exception ex)
         {
-            // Fault isolation: never interfere with live game commands
+            UnityEngine.Debug.LogWarning($"[BazaarAdvisor] CommandRecordPatch error: {ex.Message}");
         }
     }
 
@@ -61,6 +84,7 @@ internal static class CommandRecordPatch
             null => null,
             string s => s,
             InstanceId id => id.Value,
+            Card c => c.InstanceId.Value,
             Enum e => e.ToString(),
             IEnumerable list => list.Cast<object?>().Select(Describe).ToList(),
             _ when value.GetType().IsPrimitive => value,

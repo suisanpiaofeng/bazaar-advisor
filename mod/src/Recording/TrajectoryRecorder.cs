@@ -34,7 +34,14 @@ public sealed class TrajectoryRecorder : IDisposable
 
         if (methodName == "SendInitializeRun" || _activeFilePath == null)
         {
-            var hero = string.IsNullOrEmpty(preState?.Hero) ? "Unknown" : preState.Hero;
+            var hero = preState?.Hero;
+            if (string.IsNullOrEmpty(hero) || hero == "Common")
+            {
+                if (args.TryGetValue("selectedHero", out var selected) && selected is string sh && !string.IsNullOrEmpty(sh))
+                    hero = sh;
+            }
+            if (string.IsNullOrEmpty(hero))
+                hero = "Unknown";
             var stamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
             _activeFilePath = Path.Combine(
                 AdvisorConfig.RecordingsDir,

@@ -24,7 +24,7 @@ class AdvisorServer:
         catalog_path = vocab_dir / "catalog.json"
         self.vocab = json.loads(vocab_path.read_text(encoding="utf-8")) if vocab_path.exists() else {}
         self.catalog = json.loads(catalog_path.read_text(encoding="utf-8")) if catalog_path.exists() else {}
-        self.registry = ModelRegistry(models_dir, self.catalog)
+        self.registry = ModelRegistry(models_dir, self.catalog, self.vocab)
 
         self._sock: socket.socket | None = None
         self._stop = threading.Event()
@@ -58,7 +58,8 @@ class AdvisorServer:
             frame = req.get("frame")
             if not isinstance(frame, dict):
                 return {"ok": False, "error": "missing or invalid 'frame' object"}
-            out = self.registry.infer(frame)
+            lang = str(req.get("lang") or "en")
+            out = self.registry.infer(frame, lang=lang)
             out["ok"] = True
             out["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
             return out
