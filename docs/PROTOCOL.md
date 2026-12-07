@@ -28,9 +28,10 @@
   "ok": true,
   "protocol_version": 1,
   "vocab_hash": "a1b2c3d4",
-  "active_model": "dooley-4m-ema.pt",
+  "catalog_hash": "e5f6a7b8",
+  "active_model": "dooley-ppo-3.58m.pt",
   "available_models": [
-    {"file": "dooley-4m-ema.pt", "hero": "Dooley", "arch": "bazaarnet-4m", "vocab_hash": "a1b2c3d4", "stage": "ppo"}
+    {"file": "dooley-ppo-3.58m.pt", "hero": "Dooley", "arch": "BazaarNet12M-v2", "vocab_hash": "a1b2c3d4", "stage": "stage_a_bootstrap@3,580,000", "backend": "torch"}
   ]
 }
 ```
@@ -90,6 +91,8 @@
     {"action_id": 0, "cmd": "SelectItem", "prob": 0.62, "delta_win": 0.045, "label": "Buy ..."},
     {"action_id": 2, "cmd": "ExitCurrentState", "prob": 0.25, "delta_win": -0.012, "label": "Leave"}
   ],
+  "placement": [],
+  "placement_changed": false,
   "latency_ms": 4.2
 }
 ```

@@ -535,34 +535,49 @@ class ModelRegistry:
         self.heuristic = HeuristicModel(catalog)
         self.available: dict[str, ModelInfo] = {self.heuristic.info.file: self.heuristic.info}
         self._loaded_torch: dict[str, Any] = {}
+        self._meta_cache: dict[Path, tuple[int, int, dict[str, Any]]] = {}
+        self._last_dir_mtime_ns: int = -1
         self.active_key: str = self.heuristic.info.file
         self.pinned: str = "auto"
         self.refresh()
 
-    @staticmethod
-    def _inspect_pt_meta(pt: Path) -> dict[str, Any]:
+    def _inspect_pt_meta(self, pt: Path) -> dict[str, Any]:
+        try:
+            st = pt.stat()
+            cached = self._meta_cache.get(pt)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return cached[2]
+        except OSError:
+            return {}
+
+        meta: dict[str, Any] = {}
         if HAS_TORCH:
             try:
                 payload = torch.load(str(pt), map_location="cpu", weights_only=False)
                 if isinstance(payload, dict):
                     if isinstance(payload.get("meta"), dict):
-                        return payload["meta"]
-                    if isinstance(payload.get("model_config"), dict):
+                        meta = payload["meta"]
+                    elif isinstance(payload.get("model_config"), dict):
                         steps = int(payload.get("total_steps") or 0)
                         stage = str(payload.get("stage") or "v2")
-                        return {
+                        meta = {
                             "arch": payload["model_config"].get("arch") or "BazaarNet12M-v2",
                             "vocab_hash": payload.get("vocab_hash") or "",
                             "stage": f"{stage}@{steps:,}" if steps > 0 else stage,
                             "is_v2": True,
                         }
             except Exception:
-                pass
-        return {}
+                meta = {}
+        self._meta_cache[pt] = (st.st_mtime_ns, st.st_size, meta)
+        return meta
 
     def refresh(self) -> list[dict[str, Any]]:
         self.available = {self.heuristic.info.file: self.heuristic.info}
         if self.models_dir.exists():
+            try:
+                self._last_dir_mtime_ns = self.models_dir.stat().st_mtime_ns
+            except OSError:
+                pass
             for pt in sorted(self.models_dir.glob("*.pt")):
                 meta = self._inspect_pt_meta(pt)
                 hero = str(meta.get("hero") or self._guess_hero_from_name(pt.stem))
@@ -584,11 +599,9 @@ class ModelRegistry:
                 return h
         return "ALL"
 
-    def select(self, model_spec: str = "auto", hero: str = "") -> str:
-        self.refresh()
-        self.pinned = model_spec or "auto"
-        if self.pinned != "auto" and self.pinned in self.available:
-            self.active_key = self.pinned
+    def _resolve_active(self, model_spec: str, hero: str) -> str:
+        if model_spec != "auto" and model_spec in self.available:
+            self.active_key = model_spec
             return self.active_key
 
         if hero:
@@ -606,6 +619,11 @@ class ModelRegistry:
                 return self.active_key
         self.active_key = self.heuristic.info.file
         return self.active_key
+
+    def select(self, model_spec: str = "auto", hero: str = "") -> str:
+        self.refresh()
+        self.pinned = model_spec or "auto"
+        return self._resolve_active(self.pinned, hero)
 
     def _get_torch_model(self, key: str) -> Any:
         if not HAS_TORCH or not self.vocab:
@@ -630,8 +648,14 @@ class ModelRegistry:
 
     def infer(self, frame: dict[str, Any], lang: str = "en") -> dict[str, Any]:
         if self.pinned == "auto":
+            if self.models_dir.exists():
+                try:
+                    if self.models_dir.stat().st_mtime_ns != self._last_dir_mtime_ns:
+                        self.refresh()
+                except OSError:
+                    pass
             hero = str(frame.get("hero") or "")
-            self.select("auto", hero)
+            self._resolve_active("auto", hero)
         info = self.available.get(self.active_key)
         if info is not None and info.backend == "torch":
             torch_model = self._get_torch_model(self.active_key)

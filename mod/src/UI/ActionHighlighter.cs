@@ -47,7 +47,8 @@ public sealed class ActionHighlighter : IDisposable
         {
             _cachedKey = key;
             _nextResolveTime = Time.unscaledTime + 0.25f;
-            _cachedRect = ResolveScreenRect(legal);
+            var cardLookup = BuildCardLookup();
+            _cachedRect = ResolveScreenRect(legal, cardLookup);
             _cachedBadge = isZh
                 ? $"★ 推荐 {best.Prob * 100:F0}%"
                 : $"★ BEST {best.Prob * 100:F0}%";
@@ -60,8 +61,7 @@ public sealed class ActionHighlighter : IDisposable
                     foreach (var p in res.RecommendedPlacement)
                     {
                         if (!p.Changed || string.IsNullOrEmpty(p.InstanceId)) continue;
-                        var go = FindCardGameObject(p.InstanceId);
-                        if (go == null) continue;
+                        if (!cardLookup.TryGetValue(p.InstanceId, out var go)) continue;
                         var pr = ComputeScreenBounds(cam, go);
                         if (pr is Rect pRect)
                         {
@@ -80,7 +80,7 @@ public sealed class ActionHighlighter : IDisposable
             DrawHighlightBox(pRect, badge, cjkFont);
     }
 
-    private static Rect? ResolveScreenRect(LegalActionSnapshot legal)
+    private static Rect? ResolveScreenRect(LegalActionSnapshot legal, Dictionary<string, GameObject> cardLookup)
     {
         try
         {
@@ -91,7 +91,7 @@ public sealed class ActionHighlighter : IDisposable
             GameObject? targetGo = null;
             if (!string.IsNullOrEmpty(legal.TargetInstanceId))
             {
-                targetGo = FindCardGameObject(legal.TargetInstanceId!);
+                targetGo = FindCardGameObject(legal.TargetInstanceId!, cardLookup);
             }
             else if (legal.Cmd == "Reroll")
             {
@@ -117,8 +117,9 @@ public sealed class ActionHighlighter : IDisposable
         }
     }
 
-    private static GameObject? FindCardGameObject(string instanceId)
+    private static Dictionary<string, GameObject> BuildCardLookup()
     {
+        var map = new Dictionary<string, GameObject>(StringComparer.Ordinal);
         var cards = UnityEngine.Object.FindObjectsByType<CardController>(FindObjectsSortMode.None);
         foreach (var cc in cards)
         {
@@ -127,9 +128,16 @@ public sealed class ActionHighlighter : IDisposable
             if (!cc.IsCardVisible && cc is not EncounterController)
                 continue;
             var data = cc.CardData;
-            if (data != null && data.InstanceId.Value == instanceId)
-                return cc.gameObject;
+            if (data != null && !string.IsNullOrEmpty(data.InstanceId.Value))
+                map[data.InstanceId.Value] = cc.gameObject;
         }
+        return map;
+    }
+
+    private static GameObject? FindCardGameObject(string instanceId, Dictionary<string, GameObject> cardLookup)
+    {
+        if (cardLookup.TryGetValue(instanceId, out var go))
+            return go;
         if (instanceId.StartsWith("pvp_", StringComparison.OrdinalIgnoreCase))
         {
             var encounters = UnityEngine.Object.FindObjectsByType<EncounterController>(FindObjectsSortMode.None);

@@ -106,6 +106,7 @@ class BazaarStateEncoder:
 
         self.mech_dim = self.num_tags + self.num_actions + self.num_triggers + self.num_auras
         self.card_mech_table, self.card_tag_table = self._build_mechanism_tables()
+        self._fallback_cache: dict[tuple[str, str], dict[str, Any]] = {}
 
     def _build_mechanism_tables(self) -> tuple[np.ndarray, np.ndarray]:
         mech = np.zeros((self.num_cards, self.mech_dim), dtype=np.float32)
@@ -141,8 +142,13 @@ class BazaarStateEncoder:
         return mech, tags_only
 
     def _fallback_attrs(self, tid: str, tier: str) -> dict[str, Any]:
+        key = (tid, tier)
+        cached = self._fallback_cache.get(key)
+        if cached is not None:
+            return cached
         meta = self.cards_cat.get(tid)
         if not isinstance(meta, dict):
+            self._fallback_cache[key] = {}
             return {}
         tiers = meta.get("tiers") or {}
         merged: dict[str, Any] = {}
@@ -155,6 +161,7 @@ class BazaarStateEncoder:
             first = next(iter(tiers.values()))
             if isinstance(first, dict):
                 merged.update(first)
+        self._fallback_cache[key] = merged
         return merged
 
     def _item_width(self, size: str, tid: str) -> int:
@@ -278,18 +285,46 @@ class BazaarStateEncoder:
 
             nums[idx, 0] = snum / 10.0 if snum >= 0 else -1.0
             nums[idx, 1] = w / 3.0
-            nums[idx, 2] = symlog(float(attrs.get("CooldownMax", attrs.get("Cooldown", 0))))
-            nums[idx, 3] = symlog(float(attrs.get("DamageAmount", 0)))
-            nums[idx, 4] = symlog(float(attrs.get("ShieldApplyAmount", 0)))
-            nums[idx, 5] = symlog(float(attrs.get("HealAmount", 0)))
-            nums[idx, 6] = symlog(float(attrs.get("BurnApplyAmount", 0)))
-            nums[idx, 7] = symlog(float(attrs.get("PoisonApplyAmount", 0)))
-            nums[idx, 8] = symlog(float(attrs.get("CritChance", 0)))
-            nums[idx, 9] = symlog(float(attrs.get("AmmoMax", attrs.get("Ammo", 0))))
-            nums[idx, 10] = symlog(float(attrs.get("HasteAmount", 0)))
-            nums[idx, 11] = symlog(float(attrs.get("SlowAmount", 0)))
-            nums[idx, 12] = symlog(float(attrs.get("FreezeAmount", 0)))
-            nums[idx, 13] = symlog(float(attrs.get("Multicast", 0)))
+            v = attrs.get("CooldownMax")
+            if v is None:
+                v = attrs.get("Cooldown", 0)
+            if v:
+                nums[idx, 2] = symlog(float(v))
+            v = attrs.get("DamageAmount", 0)
+            if v:
+                nums[idx, 3] = symlog(float(v))
+            v = attrs.get("ShieldApplyAmount", 0)
+            if v:
+                nums[idx, 4] = symlog(float(v))
+            v = attrs.get("HealAmount", 0)
+            if v:
+                nums[idx, 5] = symlog(float(v))
+            v = attrs.get("BurnApplyAmount", 0)
+            if v:
+                nums[idx, 6] = symlog(float(v))
+            v = attrs.get("PoisonApplyAmount", 0)
+            if v:
+                nums[idx, 7] = symlog(float(v))
+            v = attrs.get("CritChance", 0)
+            if v:
+                nums[idx, 8] = symlog(float(v))
+            v = attrs.get("AmmoMax")
+            if v is None:
+                v = attrs.get("Ammo", 0)
+            if v:
+                nums[idx, 9] = symlog(float(v))
+            v = attrs.get("HasteAmount", 0)
+            if v:
+                nums[idx, 10] = symlog(float(v))
+            v = attrs.get("SlowAmount", 0)
+            if v:
+                nums[idx, 11] = symlog(float(v))
+            v = attrs.get("FreezeAmount", 0)
+            if v:
+                nums[idx, 12] = symlog(float(v))
+            v = attrs.get("Multicast", 0)
+            if v:
+                nums[idx, 13] = symlog(float(v))
             nums[idx, 14] = extra_f14
             nums[idx, 15] = extra_f15
             mask[idx] = True

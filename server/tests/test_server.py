@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import socket
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -12,16 +13,18 @@ ROOT_DIR = SERVER_DIR.parent
 sys.path.insert(0, str(SERVER_DIR))
 
 from advisor_server import AdvisorServer
+from model_registry import _adapt_frame_to_v2_obs
 from protocol import PROTOCOL_VERSION, recv_msg, send_msg
 
 
 class AdvisorServerTests(unittest.TestCase):
     def setUp(self) -> None:
+        self._tmp_models = tempfile.TemporaryDirectory()
         self.server = AdvisorServer(
             host="127.0.0.1",
             port=0,
             vocab_dir=ROOT_DIR / "vocab",
-            models_dir=ROOT_DIR / "models",
+            models_dir=Path(self._tmp_models.name),
         )
         self.port = self.server.start()
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -30,6 +33,7 @@ class AdvisorServerTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.server.stop()
         self.thread.join(timeout=2.0)
+        self._tmp_models.cleanup()
 
     def _connect(self) -> socket.socket:
         s = socket.create_connection(("127.0.0.1", self.port), timeout=3.0)
@@ -90,6 +94,27 @@ class AdvisorServerTests(unittest.TestCase):
             # Connection remains usable after error
             send_msg(s, {"op": "ping"})
             self.assertEqual(recv_msg(s), {"ok": True, "op": "ping"})
+
+    def test_adapt_frame_to_v2_obs_live_runstate(self) -> None:
+        obs = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 3,
+                "hour": 1,
+                "phase": "RunState",
+                "level": 3,
+                "offerings": [{"slot": 0, "kind": "Item", "template_id": "abc"}],
+                "legal_actions": [
+                    {"id": 0, "cmd": "SelectItem", "slot": 0},
+                    {"id": 1, "cmd": "Reroll"},
+                ],
+            }
+        )
+        self.assertEqual(obs["phase"], "ShopOrEvent")
+        self.assertEqual(obs["hour"], 2)
+        self.assertTrue(obs["can_reroll"])
+        self.assertEqual(obs["unlocked_sockets"], 8)
+        self.assertEqual(obs["legal_actions"][0]["command"], "SelectItem")
 
 
 if __name__ == "__main__":
