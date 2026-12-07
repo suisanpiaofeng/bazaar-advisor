@@ -439,9 +439,9 @@ public static class StateCollector
 
     private static bool IsCardSellable(CardSnapshot card)
     {
-        if (card.Tags.Contains("Core") || card.Tags.Contains("Unsellable"))
+        if (card.Tags.Contains("Unsellable"))
             return false;
-        if (card.Attrs.TryGetValue("SellPrice", out var sp) && sp <= 0)
+        if (card.Attrs.TryGetValue("SellPrice", out var sp) && sp < 0)
             return false;
         return true;
     }
@@ -582,6 +582,25 @@ public static class StateCollector
         }
     }
 
+    private static List<string> CollectTags(Card card)
+    {
+        var tags = card.Tags?.Select(t => t.ToString()).ToList() ?? new List<string>();
+        try
+        {
+            var tmpl = card.GetTemplate();
+            if (tmpl?.HiddenTags != null)
+            {
+                foreach (var ht in tmpl.HiddenTags)
+                {
+                    if (ht == EHiddenTag.Unsellable && !tags.Contains("Unsellable"))
+                        tags.Add("Unsellable");
+                }
+            }
+        }
+        catch { }
+        return tags;
+    }
+
     private static CardSnapshot FromItem(ItemCard card, int? socket) =>
         new()
         {
@@ -591,7 +610,7 @@ public static class StateCollector
             Size = card.Size.ToString(),
             Enchant = card.Enchantment?.ToString() ?? "",
             Socket = socket,
-            Tags = card.Tags?.Select(t => t.ToString()).ToList() ?? new List<string>(),
+            Tags = CollectTags(card),
             Attrs = card.Attributes?.ToDictionary(p => p.Key.ToString(), p => p.Value)
                 ?? new Dictionary<string, int>(),
         };
@@ -605,7 +624,7 @@ public static class StateCollector
             Size = card.Size.ToString(),
             Enchant = (card as ItemCard)?.Enchantment?.ToString() ?? "",
             Socket = socket,
-            Tags = card.Tags?.Select(t => t.ToString()).ToList() ?? new List<string>(),
+            Tags = CollectTags(card),
             Attrs = card.Attributes?.ToDictionary(p => p.Key.ToString(), p => p.Value)
                 ?? new Dictionary<string, int>(),
         };

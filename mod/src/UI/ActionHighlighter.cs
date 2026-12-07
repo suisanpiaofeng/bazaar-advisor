@@ -19,11 +19,13 @@ public sealed class ActionHighlighter : IDisposable
     private string _cachedKey = "";
     private Rect? _cachedRect;
     private string _cachedBadge = "";
+    private readonly List<(Rect Rect, string Badge)> _cachedPlacements = new();
 
     public void Invalidate()
     {
         _cachedKey = "";
         _cachedRect = null;
+        _cachedPlacements.Clear();
         _nextResolveTime = 0f;
     }
 
@@ -37,7 +39,10 @@ public sealed class ActionHighlighter : IDisposable
         if (legal == null)
             return;
 
-        var key = $"{legal.Cmd}|{legal.TargetInstanceId}|{legal.Slot}|{best.Prob:F3}|{isZh}";
+        var placeKey = res.PlacementChanged && res.RecommendedPlacement.Count > 0
+            ? string.Join(",", res.RecommendedPlacement.Where(p => p.Changed).Select(p => $"{p.InstanceId}:{p.ToSocket}"))
+            : "";
+        var key = $"{legal.Cmd}|{legal.TargetInstanceId}|{legal.Slot}|{best.Prob:F3}|{isZh}|{placeKey}";
         if (key != _cachedKey || Time.unscaledTime >= _nextResolveTime)
         {
             _cachedKey = key;
@@ -46,27 +51,33 @@ public sealed class ActionHighlighter : IDisposable
             _cachedBadge = isZh
                 ? $"★ 推荐 {best.Prob * 100:F0}%"
                 : $"★ BEST {best.Prob * 100:F0}%";
+            _cachedPlacements.Clear();
+            if (res.PlacementChanged && res.RecommendedPlacement.Count > 0)
+            {
+                var cam = Camera.main;
+                if (cam != null)
+                {
+                    foreach (var p in res.RecommendedPlacement)
+                    {
+                        if (!p.Changed || string.IsNullOrEmpty(p.InstanceId)) continue;
+                        var go = FindCardGameObject(p.InstanceId);
+                        if (go == null) continue;
+                        var pr = ComputeScreenBounds(cam, go);
+                        if (pr is Rect pRect)
+                        {
+                            var badge = isZh ? $"→ 槽位{p.ToSocket}" : $"→ Slot {p.ToSocket}";
+                            _cachedPlacements.Add((pRect, badge));
+                        }
+                    }
+                }
+            }
         }
 
         if (_cachedRect is Rect r)
             DrawHighlightBox(r, _cachedBadge, cjkFont);
 
-        if (res.PlacementChanged && res.RecommendedPlacement.Count > 0)
-        {
-            foreach (var p in res.RecommendedPlacement)
-            {
-                if (!p.Changed || string.IsNullOrEmpty(p.InstanceId)) continue;
-                var go = FindCardGameObject(p.InstanceId);
-                var cam = Camera.main;
-                if (go == null || cam == null) continue;
-                var pr = ComputeScreenBounds(cam, go);
-                if (pr is Rect pRect)
-                {
-                    var badge = isZh ? $"→ 槽位{p.ToSocket}" : $"→ Slot {p.ToSocket}";
-                    DrawHighlightBox(pRect, badge, cjkFont);
-                }
-            }
-        }
+        foreach (var (pRect, badge) in _cachedPlacements)
+            DrawHighlightBox(pRect, badge, cjkFont);
     }
 
     private static Rect? ResolveScreenRect(LegalActionSnapshot legal)

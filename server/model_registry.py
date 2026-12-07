@@ -211,8 +211,8 @@ class HeuristicModel:
             "expected_wins": round(expected_wins, 2),
             "pvp_win_prob": round(pvp_win_prob, 4),
             "top_actions": ranked,
-            "placement": placement_list,
-            "placement_changed": placement_changed,
+            "placement": [],
+            "placement_changed": False,
         }
 
 
@@ -308,8 +308,8 @@ class TorchBazaarModel:
             "expected_wins": round(expected_wins, 2),
             "pvp_win_prob": round(pvp_win_prob, 4),
             "top_actions": ranked,
-            "placement": placement_list,
-            "placement_changed": placement_changed,
+            "placement": [],
+            "placement_changed": False,
         }
 
 
@@ -458,7 +458,8 @@ class TorchBazaarModelV2:
         placement_changed = False
         if do_place and keep_logits_np is not None and slot_logits_np is not None:
             unlocked = int(obs.get("unlocked_sockets") or 10)
-            left_sock = int(obs.get("board_left_socket") or ((10 - unlocked) // 2))
+            raw_left = obs.get("board_left_socket")
+            left_sock = int(raw_left) if raw_left is not None else ((10 - unlocked) // 2)
             board_ids = {str(it.get("instance_id") or "") for it in board_items}
             arranged = decode_neural_placement(
                 board_items,
@@ -468,6 +469,7 @@ class TorchBazaarModelV2:
                 unlocked_sockets=unlocked,
                 left_socket=left_sock,
             )
+            is_zh = lang.lower().startswith("zh")
             for it, to_sock in arranged:
                 iid = str(it.get("instance_id") or "")
                 tid = str(it.get("template_id") or "")
@@ -481,7 +483,10 @@ class TorchBazaarModelV2:
                 if changed:
                     placement_changed = True
                 card_meta = self.catalog_cards.get(tid) or {}
-                name = card_meta.get("name_zh" if lang.startswith("zh") else "name") or card_meta.get("name") or tid[:8]
+                if is_zh:
+                    name = card_meta.get("title_zh") or card_meta.get("title") or card_meta.get("internal_name") or tid[:8]
+                else:
+                    name = card_meta.get("title") or card_meta.get("internal_name") or tid[:8]
                 placement_list.append({
                     "instance_id": iid,
                     "template_id": tid,
