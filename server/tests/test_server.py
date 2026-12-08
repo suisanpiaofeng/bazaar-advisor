@@ -259,6 +259,79 @@ class AdvisorServerTests(unittest.TestCase):
         )
         self.assertEqual([o["instance_id"] for o in obs["offerings"]], ["itm_3"])
 
+    def test_legal_v2_sync_filters_owned_offering(self) -> None:
+        # P1-13: a pick action targeting an already-owned offering must be dropped from legal_v2
+        obs = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 4,
+                "hour": 2,
+                "phase": "ShopOrEvent",
+                "board": [{"instance_id": "itm_1", "size": "Small", "tier": "Bronze"}],
+                "stash": [],
+                "skills": [],
+                "offerings": [
+                    {"slot": 0, "instance_id": "itm_1", "kind": "Item", "size": "Small", "tier": "Bronze", "price": 2},
+                    {"slot": 1, "instance_id": "itm_3", "kind": "Item", "size": "Small", "tier": "Bronze", "price": 2},
+                ],
+                "legal_actions": [
+                    {"id": 0, "cmd": "SelectItem", "slot": 0, "target_instance_id": "itm_1"},
+                    {"id": 1, "cmd": "SelectItem", "slot": 1, "target_instance_id": "itm_3"},
+                ],
+            }
+        )
+        self.assertEqual([o["instance_id"] for o in obs["offerings"]], ["itm_3"])
+        picks = [a for a in obs["legal_actions"] if a["command"] == "SelectItem"]
+        self.assertEqual(len(picks), 1)
+        self.assertEqual(picks[0]["card_id"], "itm_3")
+
+    def test_pvp_prep_keeps_canonical_fight_action(self) -> None:
+        # P1-13: PvPPrep with a pvp_ fight offering -> exactly one canonical SelectEncounter index 0
+        obs = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 3,
+                "hour": 6,
+                "phase": "PvPPrep",
+                "board": [],
+                "stash": [],
+                "skills": [],
+                "offerings": [
+                    {"slot": 2, "instance_id": "pvp_abc", "kind": "EventEncounterCard", "price": 0},
+                ],
+                "legal_actions": [
+                    {"id": 0, "cmd": "SelectEncounter", "slot": 2, "target_instance_id": "pvp_abc"},
+                ],
+            }
+        )
+        self.assertEqual(obs["offerings"], [])
+        picks = [a for a in obs["legal_actions"] if a["command"] == "SelectEncounter"]
+        self.assertEqual(len(picks), 1)
+        self.assertEqual(picks[0]["index"], 0)
+        self.assertIsNone(picks[0]["card_id"])
+
+    def test_pvp_prep_empty_offerings_clears_dangling_select(self) -> None:
+        # P1-13: PvPPrep with no fight offering -> dangling SelectEncounter removed
+        obs = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 3,
+                "hour": 6,
+                "phase": "PvPPrep",
+                "board": [],
+                "stash": [],
+                "skills": [],
+                "offerings": [],
+                "legal_actions": [
+                    {"id": 0, "cmd": "SelectEncounter", "slot": 0},
+                    {"id": 1, "cmd": "SellCard", "target_instance_id": "itm_x"},
+                ],
+            }
+        )
+        self.assertEqual(obs["offerings"], [])
+        self.assertFalse(any(a["command"] == "SelectEncounter" for a in obs["legal_actions"]))
+        self.assertTrue(any(a["command"] == "SellCard" for a in obs["legal_actions"]))
+
     def test_prestige_zero_not_overwritten(self) -> None:
         vocab = json.loads((ROOT_DIR / "vocab" / "vocab.json").read_text(encoding="utf-8"))
         catalog = json.loads((ROOT_DIR / "vocab" / "catalog.json").read_text(encoding="utf-8"))

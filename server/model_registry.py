@@ -353,11 +353,17 @@ def _adapt_frame_to_v2_obs(frame: dict[str, Any]) -> dict[str, Any]:
     }
     raw_offerings = frame.get("offerings") or []
     dropped_offering_ids: set[str] = set()
+    dropped_offering_slots: set[int] = set()
     offerings_in: list[dict[str, Any]] = []
     for o in raw_offerings:
         oid = str(o.get("instance_id") or "")
         if oid and oid in owned_ids:
             dropped_offering_ids.add(oid)
+            _sl = o.get("slot")
+            if _sl is None:
+                _sl = o.get("index")
+            if _sl is not None:
+                dropped_offering_slots.add(int(_sl))
             continue
         offerings_in.append(o)
     sel_free = bool(frame.get("selection_is_free"))
@@ -424,6 +430,16 @@ def _adapt_frame_to_v2_obs(frame: dict[str, Any]) -> dict[str, Any]:
         if idx is None:
             idx = a.get("slot") if a.get("slot") is not None else -1
         cid = a.get("card_id") or a.get("target_instance_id")
+        # P1-13: keep legal_v2 in sync with offerings_in — drop pick actions whose target
+        # offering was removed because the player already owns that card instance.
+        if cmd in ("SelectItem", "SelectSkill", "SelectEncounter"):
+            _raw_slot = a.get("slot")
+            if _raw_slot is None:
+                _raw_slot = a.get("index")
+            if (cid and str(cid) in dropped_offering_ids) or (
+                _raw_slot is not None and int(_raw_slot) in dropped_offering_slots
+            ):
+                continue
         if phase == "PvPPrep" and cmd == "SelectEncounter":
             cid = None
         legal_v2.append(
@@ -435,6 +451,27 @@ def _adapt_frame_to_v2_obs(frame: dict[str, Any]) -> dict[str, Any]:
                 "target_socket": a.get("target_socket", -1),
             }
         )
+
+    # P1-13: in PvPPrep the v2 observation carries no offerings (matching RunEngine).
+    # Clear SelectEncounter actions that point into that empty offering set, keeping only
+    # the canonical index-0 "start fight" action when a PvP fight offering actually exists.
+    if phase == "PvPPrep":
+        _has_fight_offering = any(
+            str(o.get("instance_id") or "").startswith("pvp_") for o in offerings_in
+        )
+        _non_pick = [a for a in legal_v2 if a["command"] != "SelectEncounter"]
+        if _has_fight_offering:
+            legal_v2 = [
+                {
+                    "command": "SelectEncounter",
+                    "index": 0,
+                    "card_id": None,
+                    "target_section": None,
+                    "target_socket": -1,
+                }
+            ] + _non_pick
+        else:
+            legal_v2 = _non_pick
 
     lv = int(frame.get("level") or 1)
     unlocked = min(10, 4 + 2 * max(0, lv - 1))

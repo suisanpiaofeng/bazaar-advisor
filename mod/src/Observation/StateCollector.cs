@@ -2,7 +2,11 @@ using System.Collections;
 using BazaarGameClient.Domain.Cards;
 using BazaarGameClient.Domain.Models;
 using BazaarGameClient.Domain.Models.Cards;
+using BazaarGameShared.Domain.Cards;
 using BazaarGameShared.Domain.Cards.Encounter.Combat;
+using BazaarGameShared.Domain.Cards.Encounter.Pedestal;
+using BazaarGameShared.Domain.Cards.Encounter.Pedestal.Behaviors;
+using BazaarGameShared.Domain.Prerequisites.Conditionals;
 using BazaarGameShared.Domain.Core;
 using BazaarGameShared.Domain.Core.Types;
 using BazaarGameShared.Domain.Players;
@@ -440,8 +444,12 @@ public static class StateCollector
 
         if (frame.Phase == "Pedestal")
         {
+            // P1-13: only offer cards that are actually eligible for this pedestal
+            // (mirrors RunEngine.IsEligibleForPedestal: upgrade tier cap, enchant eligibility, SelectionCriteria).
+            var ped = GetActivePedestalTemplate(runState);
             foreach (var item in frame.Board)
             {
+                if (!IsEligibleForPedestal(item, ped)) continue;
                 frame.LegalActions.Add(
                     new LegalActionSnapshot
                     {
@@ -455,6 +463,7 @@ public static class StateCollector
             }
             foreach (var item in frame.Stash)
             {
+                if (!IsEligibleForPedestal(item, ped)) continue;
                 frame.LegalActions.Add(
                     new LegalActionSnapshot
                     {
@@ -534,6 +543,42 @@ public static class StateCollector
                 );
             }
         }
+    }
+
+    private static TCardEncounterPedestal? GetActivePedestalTemplate(RunState? runState)
+    {
+        try
+        {
+            if (runState == null || string.IsNullOrEmpty(runState.CurrentEncounterId)) return null;
+            var encId = InstanceId.TryParse(runState.CurrentEncounterId);
+            if (!Data.Entities.TryGetValue(encId, out var encCard) || encCard == null) return null;
+            return encCard.GetTemplate() as TCardEncounterPedestal;
+        }
+        catch { return null; }
+    }
+
+    private static bool IsEligibleForPedestal(CardSnapshot snap, TCardEncounterPedestal? ped)
+    {
+        if (ped == null) return true; // no template info available -> do not over-filter
+        try
+        {
+            if (ped.Behavior is TPedestalBehaviorUpgrade && (snap.Tier == "Diamond" || snap.Tier == "Legendary"))
+                return false;
+            var iid = InstanceId.TryParse(snap.InstanceId);
+            if (!Data.Entities.TryGetValue(iid, out var liveCard) || liveCard == null) return true;
+            if (ped.Behavior is TPedestalBehaviorEnchant ench)
+            {
+                if (liveCard is not ItemCard ic) return false;
+                if (!ic.GetEnchantments().ContainsKey(ench.Enchantment)) return false;
+            }
+            if (ped.SelectionCriteria != null)
+            {
+                var ctx = new CardConditionalContext(Data.Run, new List<ICard> { liveCard }, liveCard, null);
+                if (!ped.SelectionCriteria.IsSatisfiedBy(liveCard, ctx)) return false;
+            }
+            return true;
+        }
+        catch { return true; }
     }
 
     private static bool IsCardSellable(CardSnapshot card)
