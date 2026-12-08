@@ -16,7 +16,7 @@ public sealed class BazaarAdvisorPlugin : BaseUnityPlugin
 {
     public const string PluginGuid = "com.bazaaradvisor.mod";
     public const string PluginName = "BazaarAdvisor";
-    public const string PluginVersion = "0.1.0";
+    public const string PluginVersion = "0.1.1";
 
     private Harmony? _harmony;
     private AdvisorConfig? _config;

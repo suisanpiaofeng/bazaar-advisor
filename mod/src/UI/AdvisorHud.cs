@@ -212,8 +212,8 @@ public sealed class AdvisorHud : MonoBehaviour
         }
 
         var winTitle = IsZh
-            ? "BazaarAdvisor v0.1  [F9 隐藏 | F10 设置]"
-            : "BazaarAdvisor v0.1  [F9 Hide | F10 Models]";
+            ? $"BazaarAdvisor v{BazaarAdvisorPlugin.PluginVersion}  [F9 隐藏 | F10 设置]"
+            : $"BazaarAdvisor v{BazaarAdvisorPlugin.PluginVersion}  [F9 Hide | F10 Models]";
 
         _windowRect = GUILayout.Window(
             947900,

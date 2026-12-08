@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>BazaarAdvisor</AssemblyName>
     <RootNamespace>BazaarAdvisor</RootNamespace>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <BazaarGameDir Condition="'$(BazaarGameDir)' == ''">E:\steam\steamapps\common\The Bazaar</BazaarGameDir>
     <BepInExDir>$(BazaarGameDir)\BepInEx</BepInExDir>
     <ManagedDir>$(BazaarGameDir)\TheBazaar_Data\Managed</ManagedDir>

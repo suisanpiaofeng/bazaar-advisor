@@ -160,7 +160,7 @@ public sealed class AdvisorTcpClient : IDisposable
                         {
                             ["op"] = "hello",
                             ["protocol_version"] = 1,
-                            ["plugin_version"] = "0.1.0",
+                            ["plugin_version"] = BazaarAdvisorPlugin.PluginVersion,
                             ["hero"] = "",
                         }
                     );
