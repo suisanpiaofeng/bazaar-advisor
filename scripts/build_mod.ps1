@@ -35,6 +35,12 @@ $dllSize = (Get-Item (Join-Path $DistDir "BazaarAdvisor.dll")).Length
 Write-Output "Packaged dist\BazaarAdvisor (BazaarAdvisor.dll = $dllSize bytes)."
 
 if ($Install) {
+    if (Test-Path $PluginDest) {
+        $staleServer = Join-Path $PluginDest "server"
+        $staleVocab = Join-Path $PluginDest "vocab"
+        if (Test-Path $staleServer) { Remove-Item -Recurse -Force $staleServer }
+        if (Test-Path $staleVocab) { Remove-Item -Recurse -Force $staleVocab }
+    }
     New-Item -ItemType Directory -Force -Path $PluginDest | Out-Null
     Copy-Item -Recurse -Force "$DistDir\*" $PluginDest
     Write-Output "Installed into $PluginDest"

@@ -31,6 +31,7 @@ public sealed class PlacementStep
 public sealed class AdvisorResult
 {
     public bool Connected { get; set; }
+    public long FrameSeq { get; set; }
     public string StatusText { get; set; } = "Connecting...";
     public string ActiveModel { get; set; } = "builtin:heuristic";
     public List<string> AvailableModels { get; set; } = new();
@@ -76,16 +77,20 @@ public sealed class AdvisorTcpClient : IDisposable
 
     public void EnqueueFrame(ObsFrame frame)
     {
+        if (_disposed)
+            return;
         lock (_lock)
             _pendingFrame = frame;
-        _wake.Set();
+        try { _wake.Set(); } catch (ObjectDisposedException) { }
     }
 
     public void RequestModelSelect(string modelSpec)
     {
+        if (_disposed)
+            return;
         lock (_lock)
             _pendingModelSelect = modelSpec;
-        _wake.Set();
+        try { _wake.Set(); } catch (ObjectDisposedException) { }
     }
 
     private void UpdateStatus(bool connected, string text)
@@ -95,6 +100,7 @@ public sealed class AdvisorTcpClient : IDisposable
             _latest = new AdvisorResult
             {
                 Connected = connected,
+                FrameSeq = _latest.FrameSeq,
                 StatusText = text,
                 ActiveModel = _latest.ActiveModel,
                 AvailableModels = _latest.AvailableModels,
@@ -116,6 +122,7 @@ public sealed class AdvisorTcpClient : IDisposable
 
         while (!_disposed)
         {
+            ObsFrame? inFlightFrame = null;
             try
             {
                 if (tcp == null || !tcp.Connected || stream == null)
@@ -123,7 +130,16 @@ public sealed class AdvisorTcpClient : IDisposable
                     tcp?.Dispose();
                     tcp = new TcpClient();
                     var ar = tcp.BeginConnect(_config.ServerHost, _config.ServerPort, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(1500))
+                    bool connectedInTime;
+                    try
+                    {
+                        connectedInTime = ar.AsyncWaitHandle.WaitOne(1500);
+                    }
+                    finally
+                    {
+                        ar.AsyncWaitHandle.Close();
+                    }
+                    if (!connectedInTime)
                     {
                         tcp.Dispose();
                         tcp = null;
@@ -133,8 +149,8 @@ public sealed class AdvisorTcpClient : IDisposable
                         continue;
                     }
                     tcp.EndConnect(ar);
-                    tcp.ReceiveTimeout = 3000;
-                    tcp.SendTimeout = 3000;
+                    tcp.ReceiveTimeout = 15000;
+                    tcp.SendTimeout = 5000;
                     stream = tcp.GetStream();
 
                     // Handshake
@@ -148,6 +164,8 @@ public sealed class AdvisorTcpClient : IDisposable
                             ["hero"] = "",
                         }
                     );
+                    if (hello == null || hello.Value<bool?>("ok") != true)
+                        throw new IOException("Advisor server handshake failed.");
                     ApplyModelMetadata(hello);
                     UpdateStatus(true, "Connected");
 
@@ -174,6 +192,7 @@ public sealed class AdvisorTcpClient : IDisposable
                     frame = _pendingFrame;
                     _pendingFrame = null;
                 }
+                inFlightFrame = frame;
 
                 if (modelReq != null)
                 {
@@ -199,6 +218,7 @@ public sealed class AdvisorTcpClient : IDisposable
                             ["frame"] = frame.ToWireDict(),
                         }
                     );
+                    inFlightFrame = null;
                     if (resp != null && resp.Value<bool?>("ok") == true)
                     {
                         var actions = new List<RankedAction>();
@@ -244,6 +264,7 @@ public sealed class AdvisorTcpClient : IDisposable
                             _latest = new AdvisorResult
                             {
                                 Connected = true,
+                                FrameSeq = frame.FrameSeq,
                                 StatusText = "Connected",
                                 ActiveModel = resp.Value<string>("model") ?? _latest.ActiveModel,
                                 AvailableModels = _latest.AvailableModels,
@@ -265,11 +286,18 @@ public sealed class AdvisorTcpClient : IDisposable
             }
             catch
             {
+                if (inFlightFrame != null)
+                {
+                    lock (_lock)
+                        _pendingFrame ??= inFlightFrame;
+                }
                 tcp?.Dispose();
                 tcp = null;
                 stream = null;
+                TryEnsureLocalServer();
                 UpdateStatus(false, "Reconnecting...");
-                _wake.WaitOne(1500);
+                if (!_disposed)
+                    _wake.WaitOne(1500);
             }
         }
 
@@ -294,12 +322,25 @@ public sealed class AdvisorTcpClient : IDisposable
 
         lock (_lock)
         {
-            _latest.ActiveModel = resp.Value<string>("active_model") ?? _latest.ActiveModel;
-            _latest.AvailableModels = models;
+            _latest = new AdvisorResult
+            {
+                Connected = _latest.Connected,
+                FrameSeq = _latest.FrameSeq,
+                StatusText = _latest.StatusText,
+                ActiveModel = resp.Value<string>("active_model") ?? _latest.ActiveModel,
+                AvailableModels = models,
+                WinProb = _latest.WinProb,
+                ExpectedWins = _latest.ExpectedWins,
+                PvpWinProb = _latest.PvpWinProb,
+                LatencyMs = _latest.LatencyMs,
+                TopActions = _latest.TopActions,
+                PlacementChanged = _latest.PlacementChanged,
+                RecommendedPlacement = _latest.RecommendedPlacement,
+            };
         }
     }
 
-    private static JObject? SendAndRecv(NetworkStream stream, Dictionary<string, object?> payload)
+    private static JObject SendAndRecv(NetworkStream stream, Dictionary<string, object?> payload)
     {
         var bytes = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(payload, Formatting.None));
         var header = new byte[4];
@@ -313,17 +354,17 @@ public sealed class AdvisorTcpClient : IDisposable
 
         var respHeader = ReadExact(stream, 4);
         if (respHeader == null)
-            return null;
+            throw new IOException("EOF while reading response header.");
         int len =
             (respHeader[0] << 24)
             | (respHeader[1] << 16)
             | (respHeader[2] << 8)
             | respHeader[3];
         if (len <= 0 || len > 8 * 1024 * 1024)
-            return null;
+            throw new IOException($"Invalid response frame length: {len}");
         var respBytes = ReadExact(stream, len);
         if (respBytes == null)
-            return null;
+            throw new IOException("EOF while reading response payload.");
         return JObject.Parse(Encoding.UTF8.GetString(respBytes));
     }
 
@@ -370,16 +411,16 @@ public sealed class AdvisorTcpClient : IDisposable
             var candidates = new List<string>();
             if (!string.IsNullOrWhiteSpace(_config.PythonPath) && _config.PythonPath.Trim() != "python")
                 candidates.Add(_config.PythonPath.Trim());
+            var envPy = Environment.GetEnvironmentVariable("BAZAAR_ADVISOR_PYTHON");
+            if (!string.IsNullOrWhiteSpace(envPy) && !candidates.Contains(envPy.Trim()))
+                candidates.Add(envPy.Trim());
             var localVenvPy = Path.Combine(AdvisorConfig.UserDataRoot, "venv", "Scripts", "python.exe");
-            if (File.Exists(localVenvPy))
+            if (File.Exists(localVenvPy) && !candidates.Contains(localVenvPy))
                 candidates.Add(localVenvPy);
-            var devVenvPy = @"D:\桌面\AI coding\bazaarnet\.venv\Scripts\python.exe";
-            if (File.Exists(devVenvPy))
-                candidates.Add(devVenvPy);
-            if (!candidates.Contains("python"))
-                candidates.Add("python");
             if (!candidates.Contains("py"))
                 candidates.Add("py");
+            if (!candidates.Contains("python"))
+                candidates.Add("python");
 
             foreach (var exe in candidates)
             {
@@ -396,6 +437,13 @@ public sealed class AdvisorTcpClient : IDisposable
                     var proc = Process.Start(psi);
                     if (proc != null)
                     {
+                        // Verify candidate did not exit immediately (e.g. Windows Store python alias)
+                        if (proc.WaitForExit(400))
+                        {
+                            proc.Dispose();
+                            continue;
+                        }
+                        _managedServer?.Dispose();
                         _managedServer = proc;
                         return;
                     }
@@ -414,16 +462,25 @@ public sealed class AdvisorTcpClient : IDisposable
 
     public void Dispose()
     {
+        if (_disposed)
+            return;
         _disposed = true;
-        _wake.Set();
+        try { _wake.Set(); } catch (ObjectDisposedException) { }
+        try { _worker.Join(500); } catch { }
         try
         {
-            if (_managedServer != null && !_managedServer.HasExited)
-                _managedServer.Kill();
+            if (_managedServer != null)
+            {
+                if (!_managedServer.HasExited)
+                    _managedServer.Kill();
+                _managedServer.Dispose();
+                _managedServer = null;
+            }
         }
         catch
         {
             // Ignore shutdown race
         }
+        try { _wake.Dispose(); } catch { }
     }
 }

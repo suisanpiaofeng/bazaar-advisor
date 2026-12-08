@@ -35,10 +35,10 @@ internal static class CommandRecordPatch
         var cmdType = AccessTools.TypeByName("TheBazaar.Cmd");
         if (cmdType != null)
         {
-            foreach (var name in CmdMethods)
+            var methodSet = new HashSet<string>(CmdMethods, StringComparer.Ordinal);
+            foreach (var m in AccessTools.GetDeclaredMethods(cmdType))
             {
-                var m = AccessTools.Method(cmdType, name);
-                if (m != null)
+                if (methodSet.Contains(m.Name))
                     list.Add(m);
             }
         }

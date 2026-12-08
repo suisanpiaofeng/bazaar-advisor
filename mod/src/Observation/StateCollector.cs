@@ -13,6 +13,7 @@ namespace BazaarAdvisor.Observation;
 
 public sealed class ObsFrame
 {
+    public long FrameSeq { get; set; }
     public string Hero { get; set; } = "";
     public int Day { get; set; }
     public int Hour { get; set; }
@@ -72,13 +73,22 @@ public sealed class ObsFrame
             ["legal_actions"] = LegalActions.Select(a => a.ToWireDict()).ToList(),
         };
 
-    public string ComputeSignature() =>
-        $"{Hero}|{Day}|{Hour}|{Gold}|{Victories}|{Losses}|{Phase}|{SelectionIsFree}|{CanExit}|"
-        + $"B:{string.Join(",", Board.Select(x => $"{x.InstanceId}:{x.Socket}:{x.Tier}"))}"
-        + $"|S:{string.Join(",", Stash.Select(x => x.InstanceId))}"
-        + $"|K:{string.Join(",", Skills.Select(x => x.InstanceId))}"
-        + $"|O:{string.Join(",", Offerings.Select(x => $"{x.InstanceId}:{x.Price}"))}"
-        + $"|L:{string.Join(",", LegalActions.Select(x => x.Cmd))}";
+    public string ComputeSignature()
+    {
+        var pvpSig = PvpOpponentPublic != null
+            ? $"{PvpOpponentPublic.Hero}:{PvpOpponentPublic.Level}:{PvpOpponentPublic.Victories}"
+            : "";
+        var pveSig = PveMonsters != null
+            ? string.Join(",", PveMonsters.Select(m => $"{m.TemplateId}:{m.MaxHp}:{m.Hand.Count}"))
+            : "";
+        return $"{Hero}|{Day}|{Hour}|{Gold}|{Income}|{Level}|{Xp}|{HealthMax}|{Prestige}|{Victories}|{Losses}|{Phase}|{SelectionIsFree}|{CanExit}|{CanReroll}|{RerollCost}|"
+            + $"B:{string.Join(",", Board.Select(x => $"{x.InstanceId}:{x.Socket}:{x.Tier}:{x.Enchant}"))}"
+            + $"|S:{string.Join(",", Stash.Select(x => $"{x.InstanceId}:{x.Socket}:{x.Tier}:{x.Enchant}"))}"
+            + $"|K:{string.Join(",", Skills.Select(x => $"{x.InstanceId}:{x.Tier}"))}"
+            + $"|O:{string.Join(",", Offerings.Select(x => $"{x.InstanceId}:{x.Price}:{x.Tier}:{x.Enchant}"))}"
+            + $"|PVP:{pvpSig}|PVE:{pveSig}"
+            + $"|L:{string.Join(",", LegalActions.Select(x => $"{x.Cmd}:{x.TargetInstanceId ?? x.Slot?.ToString() ?? ""}"))}";
+    }
 }
 
 public sealed class CardSnapshot
@@ -202,6 +212,9 @@ public sealed class LegalActionSnapshot
 
 public static class StateCollector
 {
+    private static long _nextFrameSeq;
+    private static float _nextErrorLogTime;
+
     public static ObsFrame? TryCapture()
     {
         try
@@ -217,11 +230,15 @@ public static class StateCollector
             int hour = Math.Clamp((int)run.Hour + 1, 1, 6);
             int level = player.GetAttributeValue(EPlayerAttributeType.Level) ?? 1;
             int unlocked = Math.Min(10, 4 + 2 * Math.Max(0, level - 1));
+            var board = ReadContainer(player.Hand);
+            var stash = ReadContainer(player.Stash);
+            var skills = ReadSkills(player);
             var offerings = ReadOfferings(runState);
-            string phase = InferPhase(day, hour, offerings);
+            string phase = InferPhase(day, hour, board, skills, offerings, runState);
 
             var frame = new ObsFrame
             {
+                FrameSeq = System.Threading.Interlocked.Increment(ref _nextFrameSeq),
                 Hero = player.Hero.ToString(),
                 Day = day,
                 Hour = hour,
@@ -239,21 +256,28 @@ public static class StateCollector
                 Phase = phase,
                 SelectionIsFree = rules?.SelectionIsFree ?? false,
                 CanExit = rules?.CanExit ?? false,
-                CanReroll = rules?.RerollRules != null && (runState?.RerollsRemaining ?? 0) > 0,
-                RerollCost = unchecked((int)(runState?.RerollCost ?? 2u)),
+                CanReroll = false,
+                RerollCost = rules?.RerollRules != null
+                    ? unchecked((int)(runState?.RerollCost ?? 2u))
+                    : -1,
                 PvpOpponentPublic = phase == "PvPPrep" ? ReadPvpOpponent() : null,
                 PveMonsters = phase == "PvESelect" ? ReadPveMonsters(runState) : null,
-                Board = ReadContainer(player.Hand),
-                Stash = ReadContainer(player.Stash),
-                Skills = ReadSkills(player),
+                Board = board,
+                Stash = stash,
+                Skills = skills,
                 Offerings = offerings,
             };
 
             BuildLegalActions(frame, runState);
             return frame;
         }
-        catch
+        catch (Exception ex)
         {
+            if (Time.unscaledTime >= _nextErrorLogTime)
+            {
+                _nextErrorLogTime = Time.unscaledTime + 10f;
+                Debug.LogWarning($"[BazaarAdvisor] StateCollector.TryCapture error: {ex.Message}");
+            }
             return null;
         }
     }
@@ -279,19 +303,18 @@ public static class StateCollector
         var skillsProp = player.GetType().GetProperty("Skills")?.GetValue(player);
         if (skillsProp is CardContainer cc && cc.Container != null)
         {
-            foreach (var (socketable, socketId) in cc.Container.GetCardsAndSockets())
+            foreach (var (socketable, _) in cc.Container.GetCardsAndSockets())
             {
                 if (socketable is Card c)
-                    list.Add(FromGenericCard(c, (int)socketId));
+                    list.Add(FromGenericCard(c, null));
             }
         }
         else if (skillsProp is IEnumerable enumerable)
         {
-            int idx = 0;
             foreach (var obj in enumerable)
             {
                 if (obj is Card c)
-                    list.Add(FromGenericCard(c, idx++));
+                    list.Add(FromGenericCard(c, null));
             }
         }
         return list;
@@ -343,6 +366,39 @@ public static class StateCollector
         return list;
     }
 
+    private static int ItemWidth(string? size) =>
+        size switch
+        {
+            "Small" => 1,
+            "Medium" => 2,
+            "Large" => 3,
+            _ => 1,
+        };
+
+    private static bool HasSpaceForItem(ObsFrame frame, OfferingSnapshot off)
+    {
+        if (!string.IsNullOrEmpty(off.TemplateId)
+            && off.Tier != "Diamond"
+            && off.Tier != "Legendary")
+        {
+            foreach (var c in frame.Board)
+            {
+                if (c.TemplateId == off.TemplateId && c.Tier == off.Tier)
+                    return true;
+            }
+            foreach (var c in frame.Stash)
+            {
+                if (c.TemplateId == off.TemplateId && c.Tier == off.Tier)
+                    return true;
+            }
+        }
+
+        int w = ItemWidth(off.Size);
+        int boardUsed = frame.Board.Sum(c => ItemWidth(c.Size));
+        int stashUsed = frame.Stash.Sum(c => ItemWidth(c.Size));
+        return (boardUsed + w <= frame.UnlockedSockets) || (stashUsed + w <= 10);
+    }
+
     private static void BuildLegalActions(ObsFrame frame, RunState? runState)
     {
         int id = 0;
@@ -354,7 +410,9 @@ public static class StateCollector
                 "SkillCard" => "SelectSkill",
                 _ => "SelectEncounter",
             };
-            if (!frame.SelectionIsFree && (cmd == "SelectItem" || cmd == "SelectSkill") && off.Price > frame.Gold)
+            if (!frame.SelectionIsFree && off.Price > frame.Gold)
+                continue;
+            if (cmd == "SelectItem" && !HasSpaceForItem(frame, off))
                 continue;
 
             string detail = string.IsNullOrWhiteSpace(off.Tier) ? off.Kind : $"{off.Tier} {off.Kind}";
@@ -371,14 +429,46 @@ public static class StateCollector
             );
         }
 
-        if (runState != null && frame.Offerings.Count > 0)
+        if (frame.Phase == "Pedestal")
+        {
+            foreach (var item in frame.Board)
+            {
+                frame.LegalActions.Add(
+                    new LegalActionSnapshot
+                    {
+                        Id = id++,
+                        Cmd = "CommitToPedestal",
+                        TargetInstanceId = item.InstanceId,
+                        TargetTemplateId = item.TemplateId,
+                        Label = $"Commit Board[{item.Socket}] ({item.Tier})",
+                    }
+                );
+            }
+            foreach (var item in frame.Stash)
+            {
+                frame.LegalActions.Add(
+                    new LegalActionSnapshot
+                    {
+                        Id = id++,
+                        Cmd = "CommitToPedestal",
+                        TargetInstanceId = item.InstanceId,
+                        TargetTemplateId = item.TemplateId,
+                        Label = $"Commit Stash[{item.Socket}] ({item.Tier})",
+                    }
+                );
+            }
+        }
+
+        if (runState != null)
         {
             var rules = runState.SelectionContextRules;
             bool canRerollRule =
                 rules?.RerollRules != null
                 && (runState.RerollsRemaining ?? 0) > 0
                 && frame.Gold >= (runState.RerollCost ?? int.MaxValue);
-            if (canRerollRule && IsRerollButtonReady())
+            bool canRerollNow = canRerollRule && IsRerollButtonReady();
+            frame.CanReroll = canRerollNow;
+            if (canRerollNow)
             {
                 frame.LegalActions.Add(
                     new LegalActionSnapshot
@@ -446,7 +536,13 @@ public static class StateCollector
         return true;
     }
 
-    private static string InferPhase(int day, int hour, List<OfferingSnapshot> offerings)
+    private static string InferPhase(
+        int day,
+        int hour,
+        List<CardSnapshot> board,
+        List<CardSnapshot> skills,
+        List<OfferingSnapshot> offerings,
+        RunState? runState)
     {
         if (Data.IsInCombat)
             return "Combat";
@@ -455,14 +551,36 @@ public static class StateCollector
             return "PvPPrep";
         if (offerings.Any(o => o.Kind == "CombatEncounterCard"))
             return "PvESelect";
-        if (offerings.Count > 0 && offerings.All(o => o.Kind == "EventEncounterCard"))
+
+        if (!string.IsNullOrEmpty(runState?.CurrentEncounterId))
+        {
+            var encId = InstanceId.TryParse(runState!.CurrentEncounterId);
+            if (Data.Entities.TryGetValue(encId, out var encCard) && encCard != null)
+            {
+                var encType = encCard.GetType().Name;
+                var encName = encCard.Name ?? "";
+                if (encType == "PedestalEncounterCard"
+                    || encType.IndexOf("Pedestal", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return "Pedestal";
+                if (encName.IndexOf("Level Up", StringComparison.OrdinalIgnoreCase) >= 0
+                    || encName.IndexOf("LevelUp", StringComparison.OrdinalIgnoreCase) >= 0
+                    || encType.IndexOf("LevelUp", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return "LevelUp";
+                if (encName.IndexOf("Fates", StringComparison.OrdinalIgnoreCase) >= 0
+                    || encType.IndexOf("Fates", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return "Fates";
+            }
+        }
+
+        if (offerings.Count > 0
+            && offerings.All(o => o.Kind == "EventEncounterCard" || o.Kind == "PedestalEncounterCard"))
             return "EncounterSelect";
-        if (offerings.Count > 0 && offerings.All(o => o.Kind == "PedestalEncounterCard"))
-            return "Pedestal";
+
+        if (day <= 1 && hour <= 1 && board.Count == 0 && skills.Count == 0)
+            return "StartRun";
+
         if (offerings.Count > 0)
             return "ShopOrEvent";
-        if (day <= 1 && hour <= 1)
-            return "StartRun";
         return "ShopOrEvent";
     }
 
@@ -543,6 +661,7 @@ public static class StateCollector
                             {
                                 ["template_id"] = sk.TemplateId.ToString(),
                                 ["tier"] = sk.Tier.ToString(),
+                                ["size"] = "Medium",
                                 ["attributes"] = sk.Attributes?.ToDictionary(kv => kv.Key.ToString(), kv => kv.Value) ?? new Dictionary<string, int>(),
                             });
                         }

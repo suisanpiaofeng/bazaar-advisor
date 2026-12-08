@@ -33,11 +33,19 @@ public sealed class ActionHighlighter : IDisposable
     {
         if (!enabled || frame == null || !res.Connected || res.TopActions.Count == 0)
             return;
+        if (res.FrameSeq != frame.FrameSeq)
+        {
+            Invalidate();
+            return;
+        }
 
         var best = res.TopActions[0];
-        var legal = frame.LegalActions.FirstOrDefault(a => a.Id == best.ActionId);
+        var legal = frame.LegalActions.FirstOrDefault(a => a.Id == best.ActionId && a.Cmd == best.Cmd);
         if (legal == null)
+        {
+            Invalidate();
             return;
+        }
 
         var placeKey = res.PlacementChanged && res.RecommendedPlacement.Count > 0
             ? string.Join(",", res.RecommendedPlacement.Where(p => p.Changed).Select(p => $"{p.InstanceId}:{p.ToSocket}"))

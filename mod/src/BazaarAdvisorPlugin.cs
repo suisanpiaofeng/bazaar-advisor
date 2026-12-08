@@ -23,6 +23,7 @@ public sealed class BazaarAdvisorPlugin : BaseUnityPlugin
     private TrajectoryRecorder? _recorder;
     private AdvisorTcpClient? _client;
     private GameObject? _hostObject;
+    private bool _cleanedUp;
 
     private void Awake()
     {
@@ -51,13 +52,23 @@ public sealed class BazaarAdvisorPlugin : BaseUnityPlugin
         );
     }
 
-    private void OnDestroy()
+    private void OnApplicationQuit() => Cleanup();
+
+    private void OnDestroy() => Cleanup();
+
+    private void Cleanup()
     {
+        if (_cleanedUp)
+            return;
+        _cleanedUp = true;
         _config?.Save();
         _client?.Dispose();
         _recorder?.Dispose();
         _harmony?.UnpatchSelf();
         if (_hostObject != null)
+        {
             Destroy(_hostObject);
+            _hostObject = null;
+        }
     }
 }

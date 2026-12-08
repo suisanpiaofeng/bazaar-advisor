@@ -1,19 +1,40 @@
 """Self-contained automated tests for BazaarAdvisor local TCP inference server."""
 from __future__ import annotations
 
+import json
+import os
 import socket
+import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+
+import numpy as np
+import torch
 
 SERVER_DIR = Path(__file__).resolve().parent.parent
 ROOT_DIR = SERVER_DIR.parent
 sys.path.insert(0, str(SERVER_DIR))
 
 from advisor_server import AdvisorServer
-from model_registry import _adapt_frame_to_v2_obs
+from model_registry import (
+    ModelRegistry,
+    TorchBazaarModelV2,
+    _adapt_frame_to_v2_obs,
+    build_instance_meta,
+    format_action_label,
+    rank_actions,
+)
+from model_v2 import (
+    BazaarNet12M,
+    BazaarStateEncoder,
+    SECTION_OFFERING,
+    SECTION_SKILL,
+    decode_neural_placement,
+)
 from protocol import PROTOCOL_VERSION, recv_msg, send_msg
 
 
@@ -115,6 +136,332 @@ class AdvisorServerTests(unittest.TestCase):
         self.assertTrue(obs["can_reroll"])
         self.assertEqual(obs["unlocked_sockets"], 8)
         self.assertEqual(obs["legal_actions"][0]["command"], "SelectItem")
+
+    def test_adapt_frame_to_v2_obs_encounter_select_and_step_alignment(self) -> None:
+        enc_obs = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 6,
+                "hour": 1,
+                "phase": "EncounterSelect",
+                "selection_is_free": False,
+                "can_reroll": False,
+                "reroll_cost": 2,
+                "offerings": [{"slot": 0, "kind": "EventEncounterCard", "price": 0}],
+                "legal_actions": [{"id": 0, "cmd": "SelectEncounter", "slot": 0}],
+            }
+        )
+        self.assertTrue(enc_obs["offerings"][0]["is_free"])
+        self.assertEqual(enc_obs["offerings"][0]["price"], 0)
+        self.assertEqual(enc_obs["reroll_cost"], -1)
+        self.assertEqual(enc_obs["legal_actions"][0]["command"], "SelectEncounter")
+
+        step_obs = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 6,
+                "hour": 2,
+                "phase": "ShopOrEvent",
+                "selection_is_free": False,
+                "can_reroll": False,
+                "reroll_cost": 2,
+                "offerings": [{"slot": 0, "kind": "EncounterStepCard", "price": 0}],
+                "legal_actions": [{"id": 0, "cmd": "SelectEncounter", "slot": 0}],
+            }
+        )
+        self.assertTrue(step_obs["offerings"][0]["is_free"])
+        self.assertEqual(step_obs["legal_actions"][0]["command"], "SelectItem")
+        self.assertEqual(step_obs["reroll_cost"], -1)
+
+    def test_offerings_and_skills_strip_slot_socket(self) -> None:
+        vocab = json.loads((ROOT_DIR / "vocab" / "vocab.json").read_text(encoding="utf-8"))
+        catalog = json.loads((ROOT_DIR / "vocab" / "catalog.json").read_text(encoding="utf-8"))
+        enc = BazaarStateEncoder(vocab, catalog)
+
+        obs = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 3,
+                "hour": 2,
+                "phase": "ShopOrEvent",
+                "skills": [
+                    {"instance_id": "sk1", "template_id": "ed7379d4-38ee-48b0-9ef0-61ed3c57ec22", "tier": "Silver", "socket": 3}
+                ],
+                "offerings": [
+                    {"slot": 2, "instance_id": "off1", "kind": "Item", "template_id": "f80077ce-aeaf-44ae-9d41-644774682081", "price": 6}
+                ],
+                "legal_actions": [{"id": 0, "cmd": "SelectItem", "slot": 2}],
+            }
+        )
+        self.assertNotIn("socket", obs["skills"][0])
+        self.assertNotIn("slot", obs["offerings"][0])
+        self.assertEqual(obs["offerings"][0]["index"], 2)
+
+        encoded = enc.encode_obs(obs)
+        skill_indices = np.where(encoded["section_ids"] == SECTION_SKILL)[0]
+        off_indices = np.where(encoded["section_ids"] == SECTION_OFFERING)[0]
+        self.assertEqual(len(skill_indices), 1)
+        self.assertEqual(len(off_indices), 1)
+        self.assertEqual(int(encoded["slot_left"][skill_indices[0]]), -1)
+        self.assertAlmostEqual(float(encoded["nums"][skill_indices[0], 0]), -1.0)
+        self.assertEqual(int(encoded["slot_left"][off_indices[0]]), -1)
+        self.assertAlmostEqual(float(encoded["nums"][off_indices[0], 0]), -1.0)
+
+    def test_mixed_encounter_select_and_start_run_phase(self) -> None:
+        mixed = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 4,
+                "hour": 1,
+                "phase": "RunState",
+                "offerings": [
+                    {"slot": 0, "kind": "EventEncounterCard", "template_id": "e1"},
+                    {"slot": 1, "kind": "PedestalEncounterCard", "template_id": "p1"},
+                ],
+                "legal_actions": [
+                    {"id": 0, "cmd": "SelectEncounter", "slot": 0},
+                    {"id": 1, "cmd": "SelectEncounter", "slot": 1},
+                ],
+            }
+        )
+        self.assertEqual(mixed["phase"], "EncounterSelect")
+        self.assertEqual(mixed["legal_actions"][0]["command"], "SelectEncounter")
+        self.assertEqual(mixed["legal_actions"][1]["command"], "SelectEncounter")
+
+        start_run = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 1,
+                "hour": 1,
+                "phase": "StartRun",
+                "offerings": [{"slot": 0, "kind": "EncounterStepCard", "template_id": "s1"}],
+                "legal_actions": [{"id": 0, "cmd": "SelectEncounter", "slot": 0}],
+            }
+        )
+        self.assertEqual(start_run["phase"], "StartRun")
+
+    def test_prestige_zero_not_overwritten(self) -> None:
+        vocab = json.loads((ROOT_DIR / "vocab" / "vocab.json").read_text(encoding="utf-8"))
+        catalog = json.loads((ROOT_DIR / "vocab" / "catalog.json").read_text(encoding="utf-8"))
+        enc = BazaarStateEncoder(vocab, catalog)
+
+        obs = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 8,
+                "hour": 4,
+                "phase": "ShopOrEvent",
+                "prestige": 0,
+                "max_hp": 1000,
+                "legal_actions": [{"id": 0, "cmd": "ExitCurrentState"}],
+            }
+        )
+        self.assertEqual(obs["prestige"], 0)
+        encoded = enc.encode_obs(obs)
+        # global_nums[7] is prestige / 20.0
+        self.assertAlmostEqual(float(encoded["global_nums"][7]), 0.0, places=5)
+
+    def test_can_reroll_and_shop_reroll_cost_alignment(self) -> None:
+        # Legal actions include Reroll even if frame had can_reroll=False -> must become True
+        obs1 = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "phase": "ShopOrEvent",
+                "can_reroll": False,
+                "reroll_cost": 4,
+                "offerings": [{"slot": 0, "kind": "Item", "price": 6}],
+                "legal_actions": [{"id": 0, "cmd": "Reroll"}],
+            }
+        )
+        self.assertTrue(obs1["can_reroll"])
+        self.assertEqual(obs1["reroll_cost"], 4)
+
+        # Shop with Item offerings where player is out of gold (no Reroll action) preserves positive reroll_cost
+        obs2 = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "phase": "ShopOrEvent",
+                "can_reroll": False,
+                "reroll_cost": 2,
+                "offerings": [{"slot": 0, "kind": "Item", "price": 6}],
+                "legal_actions": [{"id": 0, "cmd": "ExitCurrentState"}],
+            }
+        )
+        self.assertFalse(obs2["can_reroll"])
+        self.assertEqual(obs2["reroll_cost"], 2)
+
+    def test_decode_neural_placement_unstashable_and_catalog_size(self) -> None:
+        board = [
+            {"instance_id": "core", "template_id": "t_core", "tags": ["Unstashable"], "socket": 2},
+            {"instance_id": "item_a", "template_id": "t_a", "size": "Large", "socket": 4},
+        ]
+        stash = [
+            {"instance_id": "item_b", "template_id": "t_b", "size": "Large", "socket": 0},
+        ]
+        catalog_cards = {"t_core": {"size": "Medium"}}
+        # Give core a very low keep_logit; it must STILL be selected because it is Unstashable!
+        keep_logits = np.array([-10.0, 1.0, 5.0], dtype=np.float32)
+        slot_logits = np.zeros((3, 10), dtype=np.float32)
+        slot_logits[0, 2] = 5.0
+        slot_logits[2, 5] = 5.0
+
+        # unlocked_sockets = 5 -> core (width 2, locked) + item_b (width 3, highest score) = 5
+        arranged = decode_neural_placement(
+            board,
+            stash,
+            keep_logits,
+            slot_logits,
+            unlocked_sockets=5,
+            left_socket=2,
+            catalog_cards=catalog_cards,
+        )
+        ids = [it["instance_id"] for it, _ in arranged]
+        self.assertIn("core", ids)
+        self.assertIn("item_b", ids)
+        self.assertNotIn("item_a", ids)
+
+    def test_v2_model_centered_placement_gt64_actions_losses_and_reload(self) -> None:
+        vocab = json.loads((ROOT_DIR / "vocab" / "vocab.json").read_text(encoding="utf-8"))
+        catalog = json.loads((ROOT_DIR / "vocab" / "catalog.json").read_text(encoding="utf-8"))
+        enc = BazaarStateEncoder(vocab, catalog)
+
+        # Build a tiny v2 model for fast CPU unit tests
+        tiny_cfg = {
+            "arch": "BazaarNet12M-v2",
+            "d_model": 32,
+            "n_heads": 4,
+            "n_layers": 1,
+            "dim_feedforward": 64,
+        }
+        model = BazaarNet12M.from_encoder(
+            enc,
+            d_model=32,
+            n_heads=4,
+            n_layers=1,
+            dim_feedforward=64,
+            dropout=0.0,
+        )
+        # Force deterministic slot preferences: item 0 -> slot 3, item 1 -> slot 5, both keep > 0
+        with torch.no_grad():
+            model.place_keep_head[-1].weight.zero_()
+            model.place_keep_head[-1].bias.fill_(5.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pt_path = Path(tmpdir) / "dooley-test.pt"
+            payload = {
+                "model_config": tiny_cfg,
+                "model_state": model.state_dict(),
+                "vocab_hash": vocab.get("vocab_hash", ""),
+                "stage": "test",
+                "total_steps": 100,
+                "hero": "Dooley",
+            }
+            torch.save(payload, str(pt_path))
+
+            reg = ModelRegistry(Path(tmpdir), catalog, vocab)
+            reg.select("dooley-test.pt", "Dooley")
+            m1 = reg._get_torch_model("dooley-test.pt")
+            self.assertIsNotNone(m1)
+
+            # 1) Test > 64 legal actions does not crash
+            many_actions = [{"id": i, "cmd": "SellCard", "label": f"Sell {i}"} for i in range(70)]
+            frame_many = {
+                "hero": "Dooley",
+                "day": 5,
+                "hour": 2,
+                "phase": "ShopOrEvent",
+                "victories": 4,
+                "losses": 6,
+                "board": [
+                    {"instance_id": "b1", "template_id": "f80077ce-aeaf-44ae-9d41-644774682081", "size": "Medium", "socket": 3},
+                    {"instance_id": "b2", "template_id": "f80077ce-aeaf-44ae-9d41-644774682081", "size": "Medium", "socket": 5},
+                ],
+                "legal_actions": many_actions,
+            }
+            res_many = reg.infer(frame_many, lang="en")
+            self.assertEqual(len(res_many["top_actions"]), 8)
+
+            # 2) Test losses >= 5 does NOT halve win_prob compared to losses == 0 (with identical logits)
+            frame_l0 = dict(frame_many, losses=0, legal_actions=many_actions[:3])
+            frame_l6 = dict(frame_many, losses=6, legal_actions=many_actions[:3])
+            # Zero out weights so win10_raw and exp_wins are identical regardless of losses input
+            with torch.no_grad():
+                for p in m1.model.parameters():
+                    p.zero_()
+            r0 = m1.infer(frame_l0, lang="en")
+            r6 = m1.infer(frame_l6, lang="en")
+            self.assertAlmostEqual(r0["win_prob"], r6["win_prob"], places=4)
+
+            # 3) Test centered contiguous board [socket 3 (w=2), socket 5 (w=2)] in unlocked=6 (left_socket=2)
+            # has placement_changed == False when order matches
+            frame_centered = {
+                "hero": "Dooley",
+                "day": 3,
+                "hour": 2,
+                "level": 2,
+                "unlocked_sockets": 6,
+                "board_left_socket": 2,
+                "phase": "ShopOrEvent",
+                "board": [
+                    {"instance_id": "b1", "template_id": "f80077ce-aeaf-44ae-9d41-644774682081", "size": "Medium", "socket": 3},
+                    {"instance_id": "b2", "template_id": "f80077ce-aeaf-44ae-9d41-644774682081", "size": "Medium", "socket": 5},
+                ],
+                "legal_actions": [{"id": 0, "cmd": "ExitCurrentState"}],
+            }
+            rc = m1.infer(frame_centered, lang="en")
+            self.assertFalse(rc["placement_changed"])
+
+            # 4) Test Combat phase gates placement off
+            frame_combat = dict(frame_centered, phase="Combat")
+            r_combat = m1.infer(frame_combat, lang="en")
+            self.assertEqual(r_combat["placement"], [])
+            self.assertFalse(r_combat["placement_changed"])
+
+            # 5) Test ModelRegistry reloads overwritten .pt file
+            payload["total_steps"] = 200
+            torch.save(payload, str(pt_path))
+            # Bump mtime explicitly to guarantee filesystem mtime change
+            st = pt_path.stat()
+            os.utime(pt_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+            m2 = reg._get_torch_model("dooley-test.pt")
+            self.assertIsNot(m1, m2)
+            self.assertIn("200", m2.info.stage)
+
+    def test_guess_hero_from_name_token_boundaries(self) -> None:
+        self.assertEqual(ModelRegistry._guess_hero_from_name("remake-all"), "ALL")
+        self.assertEqual(ModelRegistry._guess_hero_from_name("maker_v2"), "ALL")
+        self.assertEqual(ModelRegistry._guess_hero_from_name("mak-ppo-80m"), "Mak")
+        self.assertEqual(ModelRegistry._guess_hero_from_name("dooley_v2"), "Dooley")
+
+    def test_sell_card_label_includes_location(self) -> None:
+        catalog = json.loads((ROOT_DIR / "vocab" / "catalog.json").read_text(encoding="utf-8"))
+        frame = {
+            "board": [
+                {"instance_id": "i1", "template_id": "f80077ce-aeaf-44ae-9d41-644774682081", "tier": "Gold", "socket": 4}
+            ],
+            "stash": [
+                {"instance_id": "i2", "template_id": "f80077ce-aeaf-44ae-9d41-644774682081", "tier": "Gold", "socket": 1}
+            ],
+        }
+        inst_meta = build_instance_meta(frame)
+        lbl_board = format_action_label(
+            {"cmd": "SellCard", "target_instance_id": "i1"}, inst_meta, catalog["cards"], lang="en"
+        )
+        lbl_stash = format_action_label(
+            {"cmd": "SellCard", "target_instance_id": "i2"}, inst_meta, catalog["cards"], lang="en"
+        )
+        self.assertIn("[Board:4]", lbl_board)
+        self.assertIn("[Stash:1]", lbl_stash)
+
+    def test_framing_error_closes_connection(self) -> None:
+        with self._connect() as s:
+            # Send invalid frame length (0) to trigger ValueError in recv_msg
+            s.sendall(struct.pack(">I", 0))
+            err = recv_msg(s)
+            self.assertIsNotNone(err)
+            self.assertFalse(err["ok"])
+            # Server should close connection after framing error
+            self.assertIsNone(recv_msg(s))
 
 
 if __name__ == "__main__":

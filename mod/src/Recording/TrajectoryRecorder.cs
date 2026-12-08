@@ -7,7 +7,7 @@ namespace BazaarAdvisor.Recording;
 
 public sealed class TrajectoryRecorder : IDisposable
 {
-    private readonly BlockingCollection<string> _queue = new(2048);
+    private readonly BlockingCollection<(string FilePath, string Line)> _queue = new(2048);
     private readonly Thread _writerThread;
     private readonly AdvisorConfig _config;
     private volatile bool _disposed;
@@ -59,8 +59,11 @@ public sealed class TrajectoryRecorder : IDisposable
 
         try
         {
+            var path = _activeFilePath;
+            if (string.IsNullOrEmpty(path))
+                return;
             var line = JsonConvert.SerializeObject(entry, Formatting.None);
-            _queue.TryAdd(line);
+            _queue.TryAdd((path, line));
         }
         catch
         {
@@ -70,11 +73,10 @@ public sealed class TrajectoryRecorder : IDisposable
 
     private void WriterLoop()
     {
-        foreach (var line in _queue.GetConsumingEnumerable())
+        foreach (var (path, line) in _queue.GetConsumingEnumerable())
         {
             try
             {
-                var path = _activeFilePath;
                 if (string.IsNullOrEmpty(path))
                     continue;
                 Directory.CreateDirectory(AdvisorConfig.RecordingsDir);
@@ -93,6 +95,7 @@ public sealed class TrajectoryRecorder : IDisposable
             return;
         _disposed = true;
         _queue.CompleteAdding();
+        try { _writerThread.Join(1000); } catch { }
         if (Instance == this)
             Instance = null;
     }

@@ -18,6 +18,8 @@ public sealed class AdvisorHud : MonoBehaviour
     private ObsFrame? _lastFrame;
     private bool _posDirty;
     private float _lastDragTime;
+    private int _lastDisplayedActionCount = -1;
+    private int _lastDisplayedPlacementCount = -1;
 
     private readonly ActionHighlighter _highlighter = new();
     private Texture2D? _bgTex;
@@ -76,12 +78,21 @@ public sealed class AdvisorHud : MonoBehaviour
 
         var frame = StateCollector.TryCapture();
         if (frame == null)
+        {
+            if (_lastFrame != null)
+            {
+                _lastFrame = null;
+                _lastSignature = "";
+                _highlighter.Invalidate();
+                _windowRect.height = 0f;
+            }
             return;
+        }
 
-        _lastFrame = frame;
         var sig = frame.ComputeSignature();
         if (sig != _lastSignature)
         {
+            _lastFrame = frame;
             _lastSignature = sig;
             _client.EnqueueFrame(frame);
         }
@@ -183,10 +194,22 @@ public sealed class AdvisorHud : MonoBehaviour
     private void OnGUI()
     {
         EnsureStyles();
-        _highlighter.UpdateAndDraw(_lastFrame, _client.GetLatest(), _config.HighlightBestAction, IsZh, _cjkFont);
+        var latest = _client.GetLatest();
+        _highlighter.UpdateAndDraw(_lastFrame, latest, _config.HighlightBestAction, IsZh, _cjkFont);
 
         if (!_config.HudVisible)
             return;
+
+        int dispActCount = (latest.Connected && _lastFrame != null) ? Math.Min(latest.TopActions.Count, 6) : 0;
+        int dispPlaceCount = (latest.Connected && _lastFrame != null && latest.PlacementChanged)
+            ? Math.Min(latest.RecommendedPlacement.Count(p => p.Changed), 4)
+            : 0;
+        if (dispActCount != _lastDisplayedActionCount || dispPlaceCount != _lastDisplayedPlacementCount)
+        {
+            _lastDisplayedActionCount = dispActCount;
+            _lastDisplayedPlacementCount = dispPlaceCount;
+            _windowRect.height = 0f;
+        }
 
         var winTitle = IsZh
             ? "BazaarAdvisor v0.1  [F9 隐藏 | F10 设置]"
@@ -258,7 +281,16 @@ public sealed class AdvisorHud : MonoBehaviour
         {
             "RunState" => "局内",
             "Shop" => "商店",
+            "ShopOrEvent" => "商店/事件",
+            "EncounterSelect" => "选择遭遇",
+            "PvESelect" => "选择野怪",
+            "PvPPrep" => "PvP备战",
+            "Pedestal" => "祭坛",
+            "StartRun" => "开局选择",
+            "LevelUp" => "升级奖励",
+            "Fates" => "命运",
             "Combat" => "战斗",
+            "Done" => "结束",
             _ => phase,
         };
     }
@@ -434,7 +466,7 @@ public sealed class AdvisorHud : MonoBehaviour
             {
                 try
                 {
-                    Process.Start("explorer.exe", AdvisorConfig.ModelsDir);
+                    Process.Start("explorer.exe", $"\"{AdvisorConfig.ModelsDir}\"");
                 }
                 catch { }
             }
@@ -448,6 +480,8 @@ public sealed class AdvisorHud : MonoBehaviour
                     _config.SelectedModel = m;
                     _config.Save();
                     _client.RequestModelSelect(m);
+                    if (_lastFrame != null)
+                        _client.EnqueueFrame(_lastFrame);
                 }
             }
         }

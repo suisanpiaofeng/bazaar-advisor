@@ -28,6 +28,8 @@ class AdvisorServer:
 
         self._sock: socket.socket | None = None
         self._stop = threading.Event()
+        self._clients_lock = threading.Lock()
+        self._clients: set[socket.socket] = set()
 
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
         op = req.get("op")
@@ -66,19 +68,31 @@ class AdvisorServer:
         return {"ok": False, "error": f"unknown op: {op!r}"}
 
     def _serve_client(self, conn: socket.socket) -> None:
-        with conn:
-            while not self._stop.is_set():
-                try:
-                    req = recv_msg(conn)
-                    if req is None:
+        with self._clients_lock:
+            self._clients.add(conn)
+        try:
+            with conn:
+                while not self._stop.is_set():
+                    fatal_framing_error = False
+                    try:
+                        req = recv_msg(conn)
+                        if req is None:
+                            break
+                        resp = self.handle_request(req)
+                    except ValueError as exc:
+                        fatal_framing_error = True
+                        resp = {"ok": False, "error": str(exc)}
+                    except Exception as exc:
+                        resp = {"ok": False, "error": str(exc)}
+                    try:
+                        send_msg(conn, resp)
+                    except OSError:
                         break
-                    resp = self.handle_request(req)
-                except Exception as exc:
-                    resp = {"ok": False, "error": str(exc)}
-                try:
-                    send_msg(conn, resp)
-                except OSError:
-                    break
+                    if fatal_framing_error:
+                        break
+        finally:
+            with self._clients_lock:
+                self._clients.discard(conn)
 
     def start(self) -> int:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -107,6 +121,17 @@ class AdvisorServer:
         if self._sock is not None:
             try:
                 self._sock.close()
+            except OSError:
+                pass
+        with self._clients_lock:
+            clients = list(self._clients)
+        for conn in clients:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
             except OSError:
                 pass
 

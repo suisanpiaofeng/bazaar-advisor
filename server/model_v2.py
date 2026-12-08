@@ -178,23 +178,33 @@ class BazaarStateEncoder:
         """Encode a full live RunEngine observation (with strict PvP info symmetry + PvE monsters)."""
         pvp_pub = obs.get("pvp_opponent_public")
         pve_mons = obs.get("pve_monsters")
+
+        def _int_or(key: str, default: int) -> int:
+            val = obs.get(key)
+            return int(val) if val is not None else default
+
+        max_hp_raw = obs.get("max_hp")
+        if max_hp_raw is None:
+            max_hp_raw = obs.get("health_max")
+        max_hp_val = int(max_hp_raw) if max_hp_raw is not None else 250
+
         return self.encode_sections(
             hero=str(obs.get("hero") or "Dooley"),
             phase=str(obs.get("phase") or "Unknown"),
-            day=int(obs.get("day") or 1),
-            hour=int(obs.get("hour") or 1),
-            gold=int(obs.get("gold") or 0),
-            income=int(obs.get("income") or 0),
-            level=int(obs.get("level") or 1),
-            xp=int(obs.get("xp") or 0),
-            max_hp=int(obs.get("max_hp") or 250),
-            prestige=int(obs.get("prestige") or 20),
-            victories=int(obs.get("victories") or 0),
-            losses=int(obs.get("losses") or 0),
+            day=_int_or("day", 1),
+            hour=_int_or("hour", 1),
+            gold=_int_or("gold", 0),
+            income=_int_or("income", 0),
+            level=_int_or("level", 1),
+            xp=_int_or("xp", 0),
+            max_hp=max_hp_val,
+            prestige=_int_or("prestige", 20),
+            victories=_int_or("victories", 0),
+            losses=_int_or("losses", 0),
             fates_used=bool(obs.get("fates_used") or False),
-            unlocked_sockets=int(obs.get("unlocked_sockets") or 10),
+            unlocked_sockets=_int_or("unlocked_sockets", 10),
             can_reroll=bool(obs.get("can_reroll") or False),
-            reroll_cost=int(obs.get("reroll_cost") or 0),
+            reroll_cost=_int_or("reroll_cost", 0),
             board=obs.get("board") or [],
             stash=obs.get("stash") or [],
             skills=obs.get("skills") or [],
@@ -504,7 +514,7 @@ class RelationalTransformerBlock(nn.Module):
             q,
             k,
             v,
-            attn_mask=attn_bias.to(q.dtype),
+            attn_mask=attn_bias if attn_bias.dtype == q.dtype else attn_bias.to(q.dtype),
             dropout_p=self.dropout if self.training else 0.0,
         )
         attn_out = attn_out.transpose(1, 2).contiguous().view(B, S, D)
@@ -819,7 +829,7 @@ class BazaarNet12M(nn.Module):
         ).unsqueeze(1)
 
         seq = torch.cat([cls_tok, ent], dim=1)  # (B, 1+E, D)
-        attn_bias = self._build_pair_bias(card_ids, section_ids, slot_left, slot_width, mask)
+        attn_bias = self._build_pair_bias(card_ids, section_ids, slot_left, slot_width, mask).to(seq.dtype)
 
         for blk in self.blocks:
             seq = blk(seq, attn_bias)
@@ -855,7 +865,7 @@ class BazaarNet12M(nn.Module):
             act_h = self.act_feat_proj(act_feats)  # (B, A, D)
             state_exp = cls_out.unsqueeze(1).expand(-1, A, -1)  # (B, A, D)
             act_logits = self.act_score_mlp(torch.cat([state_exp, ent_ctx, act_h], dim=-1)).squeeze(-1)
-            act_logits = act_logits.masked_fill(~act_mask, -1e9)
+            act_logits = act_logits.masked_fill(~act_mask, -1e4)
             out["action_logits"] = act_logits
 
         if compute_placement:
@@ -878,24 +888,58 @@ def decode_neural_placement(
     slot_logits: np.ndarray,
     unlocked_sockets: int = 10,
     left_socket: int = 0,
+    catalog_cards: dict[str, Any] | None = None,
 ) -> list[tuple[dict[str, Any], int]]:
     """Decode Placement Head outputs into a legal non-overlapping board arrangement [(item, socket), ...].
 
     Items are indexed in the same order BazaarStateEncoder places them: board[0..nb-1], stash[0..ns-1].
     """
-    candidates: list[tuple[float, int, dict[str, Any], np.ndarray]] = []
+    cards_cat = catalog_cards or {}
+
+    def _resolve_width(it: dict[str, Any]) -> int:
+        sz = str(it.get("size") or "")
+        if sz in SIZE_TO_WIDTH:
+            return SIZE_TO_WIDTH[sz]
+        tid = str(it.get("template_id") or "")
+        meta = cards_cat.get(tid)
+        if isinstance(meta, dict):
+            cat_sz = str(meta.get("size") or "")
+            if cat_sz in SIZE_TO_WIDTH:
+                return SIZE_TO_WIDTH[cat_sz]
+        return 1
+
+    def _is_unstashable(it: dict[str, Any]) -> bool:
+        tags = it.get("tags") or []
+        if "Unstashable" in tags:
+            return True
+        tid = str(it.get("template_id") or "")
+        meta = cards_cat.get(tid)
+        if isinstance(meta, dict):
+            if "Unstashable" in (meta.get("tags") or []) or "Unstashable" in (meta.get("hidden_tags") or []):
+                return True
+        return False
+
+    num_board = len(board)
     all_items = list(board) + list(stash)
+    selected: list[tuple[int, dict[str, Any], np.ndarray]] = []
+    candidates: list[tuple[float, int, dict[str, Any], np.ndarray]] = []
+    used_w = 0
+
     for idx, it in enumerate(all_items):
         if idx >= len(keep_logits):
             break
-        w = SIZE_TO_WIDTH.get(str(it.get("size") or ""), 1)
+        w = _resolve_width(it)
+        slog = slot_logits[idx]
+        if idx < num_board and _is_unstashable(it):
+            if used_w + w <= unlocked_sockets:
+                selected.append((w, it, slog))
+                used_w += w
+            continue
         score = float(keep_logits[idx])
-        candidates.append((score, w, it, slot_logits[idx]))
+        candidates.append((score, w, it, slog))
 
-    # Greedily select highest-keep-score items that fit within unlocked_sockets
+    # Greedily select highest-keep-score items that fit within remaining unlocked_sockets
     candidates.sort(key=lambda x: x[0], reverse=True)
-    selected: list[tuple[int, dict[str, Any], np.ndarray]] = []
-    used_w = 0
     for score, w, it, slog in candidates:
         if used_w + w <= unlocked_sockets:
             selected.append((w, it, slog))
