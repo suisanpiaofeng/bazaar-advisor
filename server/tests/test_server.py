@@ -240,6 +240,25 @@ class AdvisorServerTests(unittest.TestCase):
         )
         self.assertEqual(start_run["phase"], "StartRun")
 
+    def test_duplicate_owned_offering_id_filtered(self) -> None:
+        obs = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 4,
+                "hour": 2,
+                "phase": "ShopOrEvent",
+                "board": [{"instance_id": "itm_1", "size": "Small", "tier": "Bronze"}],
+                "stash": [{"instance_id": "itm_2", "size": "Medium", "tier": "Silver"}],
+                "skills": [],
+                "offerings": [
+                    {"slot": 0, "instance_id": "itm_2", "size": "Medium", "tier": "Silver", "price": 4},
+                    {"slot": 1, "instance_id": "itm_3", "size": "Small", "tier": "Bronze", "price": 2},
+                ],
+                "legal_actions": [],
+            }
+        )
+        self.assertEqual([o["instance_id"] for o in obs["offerings"]], ["itm_3"])
+
     def test_prestige_zero_not_overwritten(self) -> None:
         vocab = json.loads((ROOT_DIR / "vocab" / "vocab.json").read_text(encoding="utf-8"))
         catalog = json.loads((ROOT_DIR / "vocab" / "catalog.json").read_text(encoding="utf-8"))

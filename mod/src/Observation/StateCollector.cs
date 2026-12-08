@@ -233,7 +233,11 @@ public static class StateCollector
             var board = ReadContainer(player.Hand);
             var stash = ReadContainer(player.Stash);
             var skills = ReadSkills(player);
-            var offerings = ReadOfferings(runState);
+            var ownedIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var c in board) if (!string.IsNullOrEmpty(c.InstanceId)) ownedIds.Add(c.InstanceId);
+            foreach (var c in stash) if (!string.IsNullOrEmpty(c.InstanceId)) ownedIds.Add(c.InstanceId);
+            foreach (var c in skills) if (!string.IsNullOrEmpty(c.InstanceId)) ownedIds.Add(c.InstanceId);
+            var offerings = ReadOfferings(runState, ownedIds);
             string phase = InferPhase(day, hour, board, skills, offerings, runState);
 
             var frame = new ObsFrame
@@ -320,7 +324,7 @@ public static class StateCollector
         return list;
     }
 
-    private static List<OfferingSnapshot> ReadOfferings(RunState? runState)
+    private static List<OfferingSnapshot> ReadOfferings(RunState? runState, HashSet<string>? ownedIds = null)
     {
         var list = new List<OfferingSnapshot>();
         if (runState?.SelectionSet == null)
@@ -331,6 +335,11 @@ public static class StateCollector
         {
             var instanceId = InstanceId.TryParse(entry);
             if (!Data.Entities.TryGetValue(instanceId, out var card) || card == null)
+            {
+                slot++;
+                continue;
+            }
+            if (ownedIds != null && !string.IsNullOrEmpty(card.InstanceId.Value) && ownedIds.Contains(card.InstanceId.Value))
             {
                 slot++;
                 continue;

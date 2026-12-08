@@ -343,9 +343,23 @@ class TorchBazaarModel:
 
 def _adapt_frame_to_v2_obs(frame: dict[str, Any]) -> dict[str, Any]:
     """Adapt live BazaarAdvisor ObsFrame dict into BazaarStateEncoder observation format."""
-    offerings_in = frame.get("offerings") or []
     board_in = frame.get("board") or []
+    stash_in = frame.get("stash") or []
     skills_in = frame.get("skills") or []
+    owned_ids = {
+        str(c.get("instance_id") or "")
+        for c in (*board_in, *stash_in, *skills_in)
+        if c.get("instance_id")
+    }
+    raw_offerings = frame.get("offerings") or []
+    dropped_offering_ids: set[str] = set()
+    offerings_in: list[dict[str, Any]] = []
+    for o in raw_offerings:
+        oid = str(o.get("instance_id") or "")
+        if oid and oid in owned_ids:
+            dropped_offering_ids.add(oid)
+            continue
+        offerings_in.append(o)
     sel_free = bool(frame.get("selection_is_free"))
     raw_phase = str(frame.get("phase") or "")
     is_live_runstate = raw_phase == "RunState"
