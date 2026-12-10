@@ -407,9 +407,31 @@ public static class StateCollector
         }
 
         int w = ItemWidth(off.Size);
-        int boardUsed = frame.Board.Sum(c => ItemWidth(c.Size));
-        int stashUsed = frame.Stash.Sum(c => ItemWidth(c.Size));
-        return (boardUsed + w <= frame.UnlockedSockets) || (stashUsed + w <= 10);
+        // Parity with RunEngine.FindFreeSocket: require a CONTIGUOUS free socket run,
+        // not just total width headroom (width-sum overestimates space on fragmented boards).
+        int left = (10 - frame.UnlockedSockets) / 2;
+        int right = left + frame.UnlockedSockets;
+        return HasContiguousSpace(frame.Board, left, right, w) || HasContiguousSpace(frame.Stash, 0, 10, w);
+    }
+
+    private static bool HasContiguousSpace(List<CardSnapshot> cards, int lo, int hiExclusive, int width)
+    {
+        var occ = new bool[10];
+        foreach (var c in cards)
+        {
+            if (c.Socket is not int s) continue;
+            int cw = ItemWidth(c.Size);
+            for (int k = 0; k < cw && s + k < 10; k++)
+                if (s + k >= 0) occ[s + k] = true;
+        }
+        for (int s = lo; s <= hiExclusive - width; s++)
+        {
+            bool ok = true;
+            for (int k = 0; k < width; k++)
+                if (occ[s + k]) { ok = false; break; }
+            if (ok) return true;
+        }
+        return false;
     }
 
     private static void BuildLegalActions(ObsFrame frame, RunState? runState)
