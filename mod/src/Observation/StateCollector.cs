@@ -263,7 +263,11 @@ public static class StateCollector
                 BoardLeftSocket = (10 - unlocked) / 2,
                 Phase = phase,
                 SelectionIsFree = rules?.SelectionIsFree ?? false,
-                CanExit = rules?.CanExit ?? false,
+                // R-EXIT-3 (docs/LEGAL_RULES_OFFICIAL §3.6 / D10): the official ExitButton gate is
+                // `CanHandleOperation(StateOps.ExitState) && SelectionContextRules?.CanExit ?? true`.
+                // A null rules object therefore means the button IS available; reading it as false
+                // under-reported can_exit on every rules-less screen.
+                CanExit = rules?.CanExit ?? true,
                 CanReroll = false,
                 RerollCost = rules?.RerollRules != null
                     ? unchecked((int)(runState?.RerollCost ?? 2u))
@@ -390,6 +394,8 @@ public static class StateCollector
 
     private static bool HasSpaceForItem(ObsFrame frame, OfferingSnapshot off)
     {
+        // R-BUY-3: a duplicate template at the same tier fuses in place and skips the space check.
+        // Official CanFuse requires Tier < Diamond (Legendary is above Diamond in ETier).
         if (!string.IsNullOrEmpty(off.TemplateId)
             && off.Tier != "Diamond"
             && off.Tier != "Legendary")
@@ -406,15 +412,21 @@ public static class StateCollector
             }
         }
 
+        // R-BUY-4: official CardOperationUtility.GetAvailableContainer asks the container
+        // `HasSpaceFor(card)` = `CountEmptySockets() >= Size`, i.e. the TOTAL number of empty
+        // unlocked sockets — NOT a contiguous run. AddItemToContainer then clamps the target and
+        // squeezes/repacks the linked list (R-BUY-5), so a fragmented board still accepts the card.
+        // (The previous contiguous-run check was stricter than the official client and than the
+        //  sim's current physics.)
         int w = ItemWidth(off.Size);
-        // Parity with RunEngine.FindFreeSocket: require a CONTIGUOUS free socket run,
-        // not just total width headroom (width-sum overestimates space on fragmented boards).
         int left = (10 - frame.UnlockedSockets) / 2;
         int right = left + frame.UnlockedSockets;
-        return HasContiguousSpace(frame.Board, left, right, w) || HasContiguousSpace(frame.Stash, 0, 10, w);
+        return CountEmptySockets(frame.Board, left, right) >= w
+            || CountEmptySockets(frame.Stash, 0, 10) >= w;
     }
 
-    private static bool HasContiguousSpace(List<CardSnapshot> cards, int lo, int hiExclusive, int width)
+    /// <summary>Empty (unoccupied) sockets inside the unlocked window, mirroring CountEmptySockets().</summary>
+    private static int CountEmptySockets(List<CardSnapshot> cards, int lo, int hiExclusive)
     {
         var occ = new bool[10];
         foreach (var c in cards)
@@ -424,14 +436,10 @@ public static class StateCollector
             for (int k = 0; k < cw && s + k < 10; k++)
                 if (s + k >= 0) occ[s + k] = true;
         }
-        for (int s = lo; s <= hiExclusive - width; s++)
-        {
-            bool ok = true;
-            for (int k = 0; k < width; k++)
-                if (occ[s + k]) { ok = false; break; }
-            if (ok) return true;
-        }
-        return false;
+        int empty = 0;
+        for (int s = lo; s < hiExclusive && s < 10; s++)
+            if (s >= 0 && !occ[s]) empty++;
+        return empty;
     }
 
     private static void BuildLegalActions(ObsFrame frame, RunState? runState)
