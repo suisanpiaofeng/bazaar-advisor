@@ -376,7 +376,9 @@ def _adapt_frame_to_v2_obs(frame: dict[str, Any]) -> dict[str, Any]:
     elif is_live_runstate or raw_phase in ("", "Unknown"):
         if is_pvp:
             phase = "PvPPrep"
-        elif any(o.get("kind") == "CombatEncounterCard" for o in offerings_in):
+        elif offerings_in and all(o.get("kind") == "CombatEncounterCard" for o in offerings_in):
+            # ALL-combat (not any): a mixed event+combat deal inside an event screen stays
+            # ShopOrEvent, matching RunEngine / LegalOracle.InferPhase.
             phase = "PvESelect"
         elif offerings_in and all(
             o.get("kind") in ("EventEncounterCard", "PedestalEncounterCard") for o in offerings_in
@@ -425,7 +427,21 @@ def _adapt_frame_to_v2_obs(frame: dict[str, Any]) -> dict[str, Any]:
         if cmd == "Reroll":
             can_reroll = True
         if is_event_step_phase and cmd == "SelectEncounter":
-            cmd = "SelectItem"
+            # RecordingGate.MapHumanCommand bridge: only NON-item/skill offerings remap to
+            # SelectItem in event-step phases. A genuine Item/SkillCard offering keeps its own
+            # command (the old blanket remap turned priced items into space-check-free picks).
+            _slot = a.get("slot") if a.get("slot") is not None else a.get("index")
+            _off = None
+            if _slot is not None:
+                _off = next(
+                    (
+                        o for o in offerings_in
+                        if int(o["slot"] if o.get("slot") is not None else o.get("index", -1)) == int(_slot)
+                    ),
+                    None,
+                )
+            if _off is None or _off.get("kind") not in ("Item", "SkillCard"):
+                cmd = "SelectItem"
         idx = a.get("index")
         if idx is None:
             idx = a.get("slot") if a.get("slot") is not None else -1
@@ -478,6 +494,9 @@ def _adapt_frame_to_v2_obs(frame: dict[str, Any]) -> dict[str, Any]:
     obs = dict(frame)
     obs["phase"] = phase
     if is_live_runstate:
+        # Old-collector "RunState" frames read the hour counter with pre-ack timing (lag 1);
+        # keep the historical +1 repair for them only. New-collector frames (StateCollector since
+        # the T1 alignment fix) already report the raw 1-based official hour — do NOT shift again.
         obs["hour"] = min(6, int(frame.get("hour") or 0) + 1)
     if phase == "PvPPrep" and not obs.get("pvp_opponent_public"):
         obs["pvp_opponent_public"] = {

@@ -231,9 +231,19 @@ public static class StateCollector
             var runState = Data.CurrentState as RunState;
             var rules = runState?.SelectionContextRules;
             int day = (int)run.Day;
-            int hour = Math.Clamp((int)run.Hour + 1, 1, 6);
+            // T1 clock split (bazaarnet NONCOMBAT_1TO1 §2): the official Hour counter is 1-based and
+            // advances when a TOP-LEVEL encounter is SELECTED (RunHourChanged / SimUpdateRun.Hour).
+            // The old "+1 display shift" double-counted that advance: recordings show EncounterSelect
+            // at raw hour H and the entered shop at H+1, exactly like RunEngine (select h1 -> shop h2,
+            // PvE select h3, PvP prep h6). Report the raw counter verbatim.
+            int hour = Math.Clamp((int)run.Hour, 1, 6);
             int level = player.GetAttributeValue(EPlayerAttributeType.Level) ?? 1;
-            int unlocked = Math.Min(10, 4 + 2 * Math.Max(0, level - 1));
+            // Prefer the server-pushed unlock bitmask (PlayerSnapshotDTO.UnlockedSlots ->
+            // Hand.Container.UnlockedSockets); the level formula is only a fallback, mirroring
+            // RunEngine._injectedUnlockedSockets.
+            int unlocked = CountUnlockedBoardSockets(player.Hand) is int liveUnlocked and > 0
+                ? liveUnlocked
+                : Math.Min(10, 4 + 2 * Math.Max(0, level - 1));
             var board = ReadContainer(player.Hand);
             var stash = ReadContainer(player.Stash);
             var skills = ReadSkills(player);
@@ -262,7 +272,13 @@ public static class StateCollector
                 UnlockedSockets = unlocked,
                 BoardLeftSocket = (10 - unlocked) / 2,
                 Phase = phase,
-                SelectionIsFree = rules?.SelectionIsFree ?? false,
+                // T2 (RunEngine.EnterEventEncounter / OpenPendingDealtSelection): a rules-less event
+                // screen defaults SelectionIsFree to TRUE (`rules?.SelectionIsFree ?? true`), while
+                // the top-level select screens (no rules) report FALSE. Reading null as false
+                // under-reported free picks on rules-less shops.
+                SelectionIsFree = rules != null
+                    ? rules.SelectionIsFree
+                    : phase is not ("EncounterSelect" or "PvESelect" or "PvPPrep"),
                 // R-EXIT-3 (docs/LEGAL_RULES_OFFICIAL §3.6 / D10): the official ExitButton gate is
                 // `CanHandleOperation(StateOps.ExitState) && SelectionContextRules?.CanExit ?? true`.
                 // A null rules object therefore means the button IS available; reading it as false
@@ -292,6 +308,22 @@ public static class StateCollector
             }
             return null;
         }
+    }
+
+    /// <summary>Number of unlocked board sockets from the server-pushed bitmask (0 = unavailable).</summary>
+    private static int CountUnlockedBoardSockets(object? inventory)
+    {
+        try
+        {
+            var container = (inventory as CardContainer)?.Container;
+            if (container == null) return 0;
+            ushort mask = container.UnlockedSockets;
+            int n = 0;
+            for (int i = 0; i < 10; i++)
+                if ((mask & (1 << i)) != 0) n++;
+            return n;
+        }
+        catch { return 0; }
     }
 
     private static List<CardSnapshot> ReadContainer(object? inventory)
@@ -445,17 +477,26 @@ public static class StateCollector
     private static void BuildLegalActions(ObsFrame frame, RunState? runState)
     {
         int id = 0;
+        // Top-level select screens send SelectEncounterCommand; event-step screens (StartRun /
+        // ShopOrEvent / LevelUp / Fates) send the same client command but the sim encodes those
+        // picks as SelectItem(index) — keep the collector's vocabulary aligned with the phase.
+        bool choiceScreen = frame.Phase is "EncounterSelect" or "PvESelect" or "PvPPrep";
         foreach (var off in frame.Offerings)
         {
             string cmd = off.Kind switch
             {
                 "Item" => "SelectItem",
                 "SkillCard" => "SelectSkill",
-                _ => "SelectEncounter",
+                _ => choiceScreen ? "SelectEncounter" : "SelectItem",
             };
-            if (!frame.SelectionIsFree && off.Price > frame.Gold)
+            // R-ENC-1: SelectEncounterCommand checks CanBuyCard only — no SelectionIsFree escape.
+            // R-BUY-2 / R-SKILL-2: item/skill picks get the SelectionIsFree escape hatch.
+            bool afford = cmd == "SelectEncounter"
+                ? off.Price <= frame.Gold
+                : frame.SelectionIsFree || off.Price <= frame.Gold;
+            if (!afford)
                 continue;
-            if (cmd == "SelectItem" && !HasSpaceForItem(frame, off))
+            if (cmd == "SelectItem" && off.Kind == "Item" && !HasSpaceForItem(frame, off))
                 continue;
 
             string detail = string.IsNullOrWhiteSpace(off.Tier) ? off.Kind : $"{off.Tier} {off.Kind}";
@@ -510,10 +551,14 @@ public static class StateCollector
         if (runState != null)
         {
             var rules = runState.SelectionContextRules;
+            // R-RR-3/6: the official button reads `_rerollsRemaining = RerollsRemaining ?? uint.MaxValue`
+            // (null = UNLIMITED, e.g. Pearl's Dig Site) and `_rerollCost = RerollCost ?? -1`
+            // (null = unavailable). The old `?? 0` reading disabled every unlimited-reroll shop.
             bool canRerollRule =
                 rules?.RerollRules != null
-                && (runState.RerollsRemaining ?? 0) > 0
-                && frame.Gold >= (runState.RerollCost ?? int.MaxValue);
+                && (runState.RerollsRemaining ?? uint.MaxValue) != 0
+                && runState.RerollCost.HasValue
+                && frame.Gold >= unchecked((int)runState.RerollCost.Value);
             bool canRerollNow = canRerollRule && IsRerollButtonReady();
             frame.CanReroll = canRerollNow;
             if (canRerollNow)
@@ -541,8 +586,11 @@ public static class StateCollector
             }
         }
 
+        // D1: the official ChoiceState (StartRun / select screens) allows SellItem too — only
+        // Combat and Done forbid it. The old StartRun exclusion was stricter than both the
+        // official AllowedOps matrix and RunEngine's fixed enumeration.
         bool inCombat = frame.Phase == "Combat" || Data.IsInCombat;
-        if (!inCombat && frame.Phase != "StartRun")
+        if (!inCombat && frame.Phase != "Done")
         {
             foreach (var item in frame.Board)
             {
@@ -592,23 +640,24 @@ public static class StateCollector
         if (ped == null) return true; // no template info available -> do not over-filter
         try
         {
-            if (ped.Behavior is TPedestalBehaviorUpgrade && (snap.Tier == "Diamond" || snap.Tier == "Legendary"))
-                return false;
+            // R-PED-3 (RunEngine.CheckPedestalEligibility): null SelectionCriteria accepts NO card.
+            if (ped.SelectionCriteria == null) return false;
             var iid = InstanceId.TryParse(snap.InstanceId);
             if (!Data.Entities.TryGetValue(iid, out var liveCard) || liveCard == null) return true;
+            var ctx = new CardConditionalContext(Data.Run, new List<ICard> { liveCard }, liveCard, null);
+            if (!ped.SelectionCriteria.IsSatisfiedBy(liveCard, ctx)) return false;
             if (ped.Behavior is TPedestalBehaviorEnchant ench)
             {
                 if (liveCard is not ItemCard ic) return false;
-                if (!ic.GetEnchantments().ContainsKey(ench.Enchantment)) return false;
+                var enchantments = ic.GetEnchantments();
+                if (enchantments == null || !enchantments.ContainsKey(ench.Enchantment)) return false;
             }
-            if (ped.SelectionCriteria != null)
-            {
-                var ctx = new CardConditionalContext(Data.Run, new List<ICard> { liveCard }, liveCard, null);
-                if (!ped.SelectionCriteria.IsSatisfiedBy(liveCard, ctx)) return false;
-            }
+            // D8 SIM-GUARD tier cap (kept for parity with RunEngine; no DB pedestal decides on it).
+            if (ped.Behavior is TPedestalBehaviorUpgrade && (snap.Tier == "Diamond" || snap.Tier == "Legendary"))
+                return false;
             return true;
         }
-        catch { return true; }
+        catch { return false; }
     }
 
     private static bool IsCardSellable(CardSnapshot card)
@@ -630,10 +679,24 @@ public static class StateCollector
     {
         if (Data.IsInCombat)
             return "Combat";
+
+        // Official state name first (RunState.StateName is the server-pushed ERunState):
+        // LevelUp / Pedestal are their own states — the old name-sniffing on CurrentEncounterId
+        // missed them whenever the encounter card was absent from Data.Entities.
+        var stateName = runState?.StateName.ToString() ?? "";
+        if (stateName == "LevelUp")
+            return "LevelUp";
+        if (stateName == "Pedestal")
+            return "Pedestal";
+        if (stateName is "EndRunDefeat" or "EndRunVictory" or "Shutdown")
+            return "Done";
+
         if (offerings.Any(o => o.InstanceId.StartsWith("pvp_", StringComparison.OrdinalIgnoreCase))
             || (hour == 6 && Data.SimPvpOpponent != null && offerings.Count == 0))
             return "PvPPrep";
-        if (offerings.Any(o => o.Kind == "CombatEncounterCard"))
+        // ALL combat offerings (not Any): a mixed event+combat deal inside an event screen is
+        // ShopOrEvent, matching RunEngine / LegalOracle.InferPhase.
+        if (offerings.Count > 0 && offerings.All(o => o.Kind == "CombatEncounterCard"))
             return "PvESelect";
 
         if (!string.IsNullOrEmpty(runState?.CurrentEncounterId))

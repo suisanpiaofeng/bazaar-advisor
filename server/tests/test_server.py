@@ -545,6 +545,91 @@ class AdvisorServerTests(unittest.TestCase):
         self.assertIn("[Board:4]", lbl_board)
         self.assertIn("[Stash:1]", lbl_stash)
 
+    def test_new_collector_hour_not_double_shifted(self) -> None:
+        # T1 alignment: new-collector frames report the raw 1-based official hour (select h1 ->
+        # shop h2). Only old "RunState" frames get the historical +1 pre-ack repair.
+        obs = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 8,
+                "hour": 2,
+                "phase": "ShopOrEvent",
+                "offerings": [{"slot": 0, "kind": "Item", "price": 4}],
+                "legal_actions": [{"id": 0, "cmd": "SelectItem", "slot": 0}],
+            }
+        )
+        self.assertEqual(obs["hour"], 2)
+        old = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 8,
+                "hour": 1,
+                "phase": "RunState",
+                "offerings": [{"slot": 0, "kind": "Item", "price": 4}],
+                "legal_actions": [{"id": 0, "cmd": "SelectItem", "slot": 0}],
+            }
+        )
+        self.assertEqual(old["hour"], 2)
+
+    def test_mixed_event_combat_deal_stays_shop_or_event(self) -> None:
+        # PvESelect requires ALL offerings to be CombatEncounterCard (LegalOracle.InferPhase);
+        # a mixed event+combat deal inside an event screen is ShopOrEvent.
+        obs = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 4,
+                "hour": 3,
+                "phase": "RunState",
+                "offerings": [
+                    {"slot": 0, "kind": "EventEncounterCard", "template_id": "e1"},
+                    {"slot": 1, "kind": "CombatEncounterCard", "template_id": "c1"},
+                ],
+                "legal_actions": [
+                    {"id": 0, "cmd": "SelectEncounter", "slot": 0},
+                    {"id": 1, "cmd": "SelectEncounter", "slot": 1},
+                ],
+            }
+        )
+        self.assertEqual(obs["phase"], "ShopOrEvent")
+        pure = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 4,
+                "hour": 3,
+                "phase": "RunState",
+                "offerings": [
+                    {"slot": 0, "kind": "CombatEncounterCard", "template_id": "c1"},
+                    {"slot": 1, "kind": "CombatEncounterCard", "template_id": "c2"},
+                ],
+                "legal_actions": [{"id": 0, "cmd": "SelectEncounter", "slot": 0}],
+            }
+        )
+        self.assertEqual(pure["phase"], "PvESelect")
+
+    def test_event_step_remap_keeps_item_and_skill_commands(self) -> None:
+        # MapHumanCommand parity: in event-step phases only NON-item/skill offerings remap
+        # SelectEncounter -> SelectItem; genuine Item/SkillCard picks keep their command.
+        obs = _adapt_frame_to_v2_obs(
+            {
+                "hero": "Dooley",
+                "day": 3,
+                "hour": 2,
+                "phase": "ShopOrEvent",
+                "offerings": [
+                    {"slot": 0, "kind": "Item", "template_id": "i1", "price": 2},
+                    {"slot": 1, "kind": "SkillCard", "template_id": "s1", "price": 2},
+                    {"slot": 2, "kind": "EncounterStepCard", "template_id": "st1", "price": 0},
+                ],
+                "legal_actions": [
+                    {"id": 0, "cmd": "SelectEncounter", "slot": 0},
+                    {"id": 1, "cmd": "SelectEncounter", "slot": 1},
+                    {"id": 2, "cmd": "SelectEncounter", "slot": 2},
+                ],
+            }
+        )
+        cmds = [a["command"] for a in obs["legal_actions"]]
+        self.assertEqual(cmds, ["SelectEncounter", "SelectEncounter", "SelectItem"])
+
     def test_framing_error_closes_connection(self) -> None:
         with self._connect() as s:
             # Send invalid frame length (0) to trigger ValueError in recv_msg
